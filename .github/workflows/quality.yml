@@ -1,0 +1,41 @@
+name: RestoMAX CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: restomax-ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      JWT_SECRET: restomax-ci-only-secret-0123456789abcdef0123456789abcdef0123456789
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: TypeScript checks
+        run: npm run lint
+      - name: Unit and flow tests
+        run: npm run test:unit
+      - name: Authentication and authorization tests
+        run: npm run test:auth
+      - name: Production frontend build
+        run: npm run build
