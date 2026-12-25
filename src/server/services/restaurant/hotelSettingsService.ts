@@ -1,5 +1,5 @@
 import { type AuthContext, recordAudit } from '../../auth.ts';
-import { getKnex } from '../../knex.ts';
+import { withTransaction } from '../../knex.ts';
 import { broadcastRestaurantEvent } from '../../ws.ts';
 import { assertTenantId } from './shared.ts';
 import {
@@ -86,16 +86,17 @@ function mapSettingsRow(row: Record<string, unknown>): HotelSettings {
 export async function getHotelSettings(restaurantId: string): Promise<HotelSettings> {
   assertTenantId(restaurantId);
   const rid = restaurantId;
-  const knex = getKnex();
-  const row = await knex('hotel_settings').where({ restaurant_id: rid }).first();
-  if (row) {
-    return mapSettingsRow(row as Record<string, unknown>);
-  }
-  const rest = await knex('restaurants')
-    .where({ id: rid })
-    .select('name', 'phone', 'email', 'address', 'city')
-    .first();
-  return buildDefaultSettings(rid, (rest as Record<string, unknown> | undefined) ?? null);
+  return withTransaction(async (trx) => {
+    const row = await trx('hotel_settings').where({ restaurant_id: rid }).first();
+    if (row) {
+      return mapSettingsRow(row as Record<string, unknown>);
+    }
+    const rest = await trx('restaurants')
+      .where({ id: rid })
+      .select('name', 'phone', 'email', 'address', 'city')
+      .first();
+    return buildDefaultSettings(rid, (rest as Record<string, unknown> | undefined) ?? null);
+  });
 }
 
 export async function updateHotelSettings(
@@ -105,12 +106,20 @@ export async function updateHotelSettings(
 ): Promise<HotelSettings> {
   assertTenantId(restaurantId);
   const rid = restaurantId;
-  const knex = getKnex();
-  const existing = await knex('hotel_settings').where({ restaurant_id: rid }).first();
-  const current = await getHotelSettings(rid);
   const now = new Date().toISOString();
+  const next = await withTransaction(async (trx) => {
+    const existing = await trx('hotel_settings').where({ restaurant_id: rid }).first();
+    const rest = existing
+      ? null
+      : await trx('restaurants')
+          .where({ id: rid })
+          .select('name', 'phone', 'email', 'address', 'city')
+          .first();
+    const current = existing
+      ? mapSettingsRow(existing as Record<string, unknown>)
+      : buildDefaultSettings(rid, (rest as Record<string, unknown> | undefined) ?? null);
 
-  const next: HotelSettings = {
+    const nextSettings: HotelSettings = {
     restaurantId: rid,
     hotelName: patch.hotelName !== undefined ? patch.hotelName : current.hotelName,
     hotelPhone: patch.hotelPhone !== undefined ? patch.hotelPhone : current.hotelPhone,
@@ -165,41 +174,44 @@ export async function updateHotelSettings(
   };
 
   const payload = {
-    hotel_name: next.hotelName,
-    hotel_phone: next.hotelPhone,
-    hotel_email: next.hotelEmail,
-    hotel_address: next.hotelAddress,
-    star_rating: next.starRating,
-    default_check_in_time: next.defaultCheckInTime,
-    default_check_out_time: next.defaultCheckOutTime,
-    late_check_out_fee_percent: next.lateCheckOutFeePercent,
-    require_guest_id_on_check_in: next.requireGuestIdOnCheckIn,
-    allow_pending_balance_check_out: next.allowPendingBalanceCheckOut,
-    auto_dirty_on_check_out: next.autoDirtyOnCheckOut,
-    city_tax_per_night_xof: next.cityTaxPerNightXof,
-    vat_rate_percent: next.vatRatePercent,
-    invoice_prefix: next.invoicePrefix,
-    receipt_footer: next.receiptFooter,
-    cancellation_policy: next.cancellationPolicy,
-    accepted_payment_methods_json: JSON.stringify(next.acceptedPaymentMethods),
+    hotel_name: nextSettings.hotelName,
+    hotel_phone: nextSettings.hotelPhone,
+    hotel_email: nextSettings.hotelEmail,
+    hotel_address: nextSettings.hotelAddress,
+    star_rating: nextSettings.starRating,
+    default_check_in_time: nextSettings.defaultCheckInTime,
+    default_check_out_time: nextSettings.defaultCheckOutTime,
+    late_check_out_fee_percent: nextSettings.lateCheckOutFeePercent,
+    require_guest_id_on_check_in: nextSettings.requireGuestIdOnCheckIn,
+    allow_pending_balance_check_out: nextSettings.allowPendingBalanceCheckOut,
+    auto_dirty_on_check_out: nextSettings.autoDirtyOnCheckOut,
+    city_tax_per_night_xof: nextSettings.cityTaxPerNightXof,
+    vat_rate_percent: nextSettings.vatRatePercent,
+    invoice_prefix: nextSettings.invoicePrefix,
+    receipt_footer: nextSettings.receiptFooter,
+    cancellation_policy: nextSettings.cancellationPolicy,
+    accepted_payment_methods_json: JSON.stringify(nextSettings.acceptedPaymentMethods),
     updated_at: now,
   };
 
-  if (existing) {
-    await knex('hotel_settings').where({ restaurant_id: rid }).update(payload);
-  } else {
-    await knex('hotel_settings').insert({ restaurant_id: rid, ...payload });
-  }
+    if (existing) {
+      await trx('hotel_settings').where({ restaurant_id: rid }).update(payload);
+    } else {
+      await trx('hotel_settings').insert({ restaurant_id: rid, ...payload });
+    }
 
-  await recordAudit(knex, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_SETTINGS_UPDATED',
-    targetType: 'HOTEL_SETTINGS',
-    targetId: rid,
-    details: `${next.hotelName} (préfixe ${next.invoicePrefix})`,
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_SETTINGS_UPDATED',
+      targetType: 'HOTEL_SETTINGS',
+      targetId: rid,
+      details: `${nextSettings.hotelName} (préfixe ${nextSettings.invoicePrefix})`,
+    });
+
+    return nextSettings;
   });
 
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'settings' });

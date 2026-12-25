@@ -711,7 +711,10 @@ test('Hotel PMS enforces plan gating, full stay/folio/housekeeping lifecycle, ov
   const inv = splitInvRes.data.invoice;
   assert.ok(inv.hotelSubtotalXof > 0, 'Sous-total hôtel doit être > 0');
   assert.equal(inv.restaurantSubtotalXof, 18500 + 12000);
-  assert.equal(inv.hotelSubtotalXof + inv.restaurantSubtotalXof, inv.stay.totalChargesXof);
+  assert.equal(
+    inv.hotelSubtotalXof + inv.restaurantSubtotalXof + inv.cityTaxTotalXof,
+    inv.stay.totalChargesXof,
+  );
 
   // Solder le séjour -> règlement automatique des commandes resto liées + trace HOTEL_TRANSFER
   const balanceToPay = Number(inv.stay.balanceDueXof);

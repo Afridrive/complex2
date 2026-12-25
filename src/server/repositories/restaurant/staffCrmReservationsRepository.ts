@@ -37,6 +37,9 @@ export class StaffCrmReservationsRepository extends BaseRepository {
         ),
       )
       .where('rm.restaurant_id', rid)
+      .andWhere((qb) => {
+        qb.whereNull('rm.entity_scope').orWhereNot('rm.entity_scope', 'HOTEL');
+      })
       .orderBy('rm.created_at', 'asc')) as Array<Record<string, unknown>>;
 
     return rows.map((r) => ({
@@ -85,6 +88,9 @@ export class StaffCrmReservationsRepository extends BaseRepository {
         'rm.status': 'ACTIVE',
         'u.status': 'ACTIVE',
       })
+      .andWhere((qb) => {
+        qb.whereNull('rm.entity_scope').orWhereNot('rm.entity_scope', 'HOTEL');
+      })
       .whereIn('rm.role', ['WAITER', 'CASHIER'])
       .whereNotNull('u.pin_hash')
       .andWhere('u.pin_hash', '!=', '')
@@ -119,6 +125,9 @@ export class StaffCrmReservationsRepository extends BaseRepository {
         'rm.restaurant_id': rid,
         'rm.status': 'ACTIVE',
         'u.status': 'ACTIVE',
+      })
+      .andWhere((qb) => {
+        qb.whereNull('rm.entity_scope').orWhereNot('rm.entity_scope', 'HOTEL');
       })
       .whereIn('rm.role', ['WAITER', 'CASHIER'])
       .whereNotNull('u.pin_hash')

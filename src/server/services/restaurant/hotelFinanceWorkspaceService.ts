@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { type AuthContext, recordAudit } from '../../auth.ts';
-import { getKnex, withTransaction } from '../../knex.ts';
+import { withTransaction } from '../../knex.ts';
 import { broadcastRestaurantEvent } from '../../ws.ts';
 import { AppError } from '../errors.ts';
 import { assertTenantId } from './shared.ts';
@@ -114,6 +114,7 @@ function mapPayrollEntry(row: Record<string, unknown>): HotelPayrollEntry {
   return {
     id: String(row.id),
     restaurantId: String(row.restaurant_id),
+    employeeId: row.employee_id ? String(row.employee_id) : null,
     staffName: String(row.staff_name || ''),
     roleLabel: String(row.role_label || 'Réception'),
     periodMonth: String(row.period_month || ''),
@@ -168,10 +169,14 @@ export async function getHotelFinanceWorkspace(
   params: { from?: string; to?: string } = {},
 ): Promise<HotelFinanceWorkspaceData> {
   assertTenantId(rid);
-  const kx = getKnex();
   const summary = await getHotelFinanceSummary(rid, params);
   const fromTs = `${summary.from}T00:00:00.000Z`;
   const toTs = `${summary.to}T23:59:59.999Z`;
+
+  const [guests, companies] = await Promise.all([
+    listGuests(rid),
+    listCompanies(rid),
+  ]);
 
   const [
     folioSplitRows,
@@ -181,73 +186,71 @@ export async function getHotelFinanceWorkspace(
     cashRows,
     payrollRows,
     b2bRows,
-    guests,
-    companies,
     maintRows,
     invRows,
     auditRows,
-  ] = await Promise.all([
-    kx('hotel_folio_items as f')
-      .join('hotel_stays as s', 's.id', 'f.stay_id')
-      .where('f.restaurant_id', rid)
-      .whereNotIn('s.status', ['CANCELLED', 'NO_SHOW'])
-      .andWhere('f.created_at', '>=', fromTs)
-      .andWhere('f.created_at', '<=', toTs)
-      .select('f.category', 'f.total_xof', 'f.linked_order_id'),
-    kx('orders as o')
-      .leftJoin('hotel_stays as s', 's.id', 'o.hotel_stay_id')
-      .where('o.restaurant_id', rid)
-      .whereNotNull('o.hotel_stay_id')
-      .select(
-        'o.id as order_id',
-        'o.order_number',
-        'o.hotel_stay_id',
-        'o.hotel_room_number',
-        'o.hotel_service_label',
-        'o.hotel_charge_status',
-        'o.total_xof',
-        'o.paid_xof',
-        'o.status',
-        'o.created_at',
-        's.reference as stay_reference',
-        's.guest_name',
-      )
-      .orderBy('o.created_at', 'desc')
-      .limit(200),
-    kx('hotel_suppliers').where({ restaurant_id: rid }).orderBy('name', 'asc'),
-    kx('hotel_purchase_orders as po')
-      .leftJoin('hotel_suppliers as sup', 'sup.id', 'po.supplier_id')
-      .where('po.restaurant_id', rid)
-      .select('po.*', 'sup.name as supplier_name')
-      .orderBy('po.order_date', 'desc')
-      .orderBy('po.created_at', 'desc'),
-    kx('hotel_cash_sessions')
-      .where({ restaurant_id: rid })
-      .orderBy('opened_at', 'desc')
-      .limit(60),
-    kx('hotel_payroll_entries')
-      .where({ restaurant_id: rid })
-      .orderBy('period_month', 'desc')
-      .orderBy('created_at', 'desc'),
-    kx('hotel_b2b_invoices')
-      .where({ restaurant_id: rid })
-      .orderBy('created_at', 'desc'),
-    listGuests(rid),
-    listCompanies(rid),
-    kx('hotel_maintenance_tickets')
-      .where({ restaurant_id: rid })
-      .whereIn('status', ['OPEN', 'IN_PROGRESS'])
-      .count<{ cnt: string | number }[]>('id as cnt')
-      .first(),
-    kx('hotel_inventory_items')
-      .where({ restaurant_id: rid })
-      .select('quantity', 'min_threshold'),
-    kx('audit_logs')
-      .where({ restaurant_id: rid })
-      .andWhere('action', 'like', 'HOTEL_%')
-      .orderBy('created_at', 'desc')
-      .limit(100),
-  ]);
+  ] = await withTransaction((trx) =>
+    Promise.all([
+      trx('hotel_folio_items as f')
+        .join('hotel_stays as s', 's.id', 'f.stay_id')
+        .where('f.restaurant_id', rid)
+        .whereNotIn('s.status', ['CANCELLED', 'NO_SHOW'])
+        .andWhere('f.created_at', '>=', fromTs)
+        .andWhere('f.created_at', '<=', toTs)
+        .select('f.category', 'f.total_xof', 'f.linked_order_id'),
+      trx('orders as o')
+        .leftJoin('hotel_stays as s', 's.id', 'o.hotel_stay_id')
+        .where('o.restaurant_id', rid)
+        .whereNotNull('o.hotel_stay_id')
+        .select(
+          'o.id as order_id',
+          'o.order_number',
+          'o.hotel_stay_id',
+          'o.hotel_room_number',
+          'o.hotel_service_label',
+          'o.hotel_charge_status',
+          'o.total_xof',
+          'o.paid_xof',
+          'o.status',
+          'o.created_at',
+          's.reference as stay_reference',
+          's.guest_name',
+        )
+        .orderBy('o.created_at', 'desc')
+        .limit(200),
+      trx('hotel_suppliers').where({ restaurant_id: rid }).orderBy('name', 'asc'),
+      trx('hotel_purchase_orders as po')
+        .leftJoin('hotel_suppliers as sup', 'sup.id', 'po.supplier_id')
+        .where('po.restaurant_id', rid)
+        .select('po.*', 'sup.name as supplier_name')
+        .orderBy('po.order_date', 'desc')
+        .orderBy('po.created_at', 'desc'),
+      trx('hotel_cash_sessions')
+        .where({ restaurant_id: rid })
+        .orderBy('opened_at', 'desc')
+        .limit(60),
+      trx('hotel_payroll_entries')
+        .where({ restaurant_id: rid })
+        .orderBy('period_month', 'desc')
+        .orderBy('created_at', 'desc'),
+      trx('hotel_b2b_invoices')
+        .where({ restaurant_id: rid })
+        .orderBy('created_at', 'desc'),
+      trx('hotel_maintenance_tickets')
+        .where({ restaurant_id: rid })
+        .whereIn('status', ['OPEN', 'IN_PROGRESS'])
+        .count<{ cnt: string | number }[]>('id as cnt')
+        .first(),
+      trx('hotel_inventory_items')
+        .where({ restaurant_id: rid })
+        .select('quantity', 'min_threshold'),
+      trx('audit_logs')
+        .where({ restaurant_id: rid })
+        .andWhere('action', 'like', 'HOTEL_%')
+        .orderBy('created_at', 'desc')
+        .limit(100),
+    ]),
+  );
 
   let hotelOwnRevenueXof = 0;
   let restaurantChargedFolioXof = 0;
@@ -531,13 +534,14 @@ export async function createHotelPurchaseOrder(
   });
 
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'finance', id });
-  const kx = getKnex();
-  const row = (await kx('hotel_purchase_orders as po')
-    .leftJoin('hotel_suppliers as sup', 'sup.id', 'po.supplier_id')
-    .where('po.id', id)
-    .andWhere('po.restaurant_id', rid)
-    .select('po.*', 'sup.name as supplier_name')
-    .first()) as Record<string, unknown>;
+  const row = (await withTransaction((trx) =>
+    trx('hotel_purchase_orders as po')
+      .leftJoin('hotel_suppliers as sup', 'sup.id', 'po.supplier_id')
+      .where('po.id', id)
+      .andWhere('po.restaurant_id', rid)
+      .select('po.*', 'sup.name as supplier_name')
+      .first(),
+  )) as Record<string, unknown>;
   return mapPurchaseOrder(row);
 }
 
@@ -737,71 +741,70 @@ export async function closeHotelCashSession(
 
 export async function getHotelCashierWorkspace(rid: string) {
   assertTenantId(rid);
-  const kx = getKnex();
+  return withTransaction(async (trx) => {
+    const [openSessionRow, recentClosedRows, openOrderRows, recentPaymentRows] =
+      await Promise.all([
+        trx('hotel_cash_sessions')
+          .where({ restaurant_id: rid, status: 'OPEN' })
+          .orderBy('opened_at', 'desc')
+          .first() as Promise<Record<string, unknown> | undefined>,
+        trx('hotel_cash_sessions')
+          .where({ restaurant_id: rid, status: 'CLOSED' })
+          .orderBy('closed_at', 'desc')
+          .limit(5) as Promise<Array<Record<string, unknown>>>,
+        trx('orders')
+          .where({ restaurant_id: rid })
+          .whereNull('hotel_stay_id')
+          .whereNotIn('status', ['CANCELLED'])
+          .andWhereRaw('total_xof > paid_xof')
+          .orderBy('created_at', 'desc')
+          .limit(40)
+          .select(
+            'id',
+            'order_number',
+            'customer_name',
+            'order_type',
+            'status',
+            'total_xof',
+            'paid_xof',
+            'notes',
+            'created_at',
+          ) as Promise<Array<Record<string, unknown>>>,
+        trx('hotel_payments as p')
+          .leftJoin('hotel_stays as s', 's.id', 'p.stay_id')
+          .leftJoin('hotel_rooms as r', 'r.id', 's.room_id')
+          .where('p.restaurant_id', rid)
+          .orderBy('p.created_at', 'desc')
+          .limit(25)
+          .select(
+            'p.id',
+            'p.stay_id',
+            'p.amount_xof',
+            'p.method',
+            'p.reference',
+            'p.notes',
+            'p.created_at',
+            's.reference as stay_reference',
+            's.guest_name',
+            'r.number as room_number',
+          ) as Promise<Array<Record<string, unknown>>>,
+      ]);
 
-  const [openSessionRow, recentClosedRows, openOrderRows, recentPaymentRows] =
-    await Promise.all([
-      kx('hotel_cash_sessions')
-        .where({ restaurant_id: rid, status: 'OPEN' })
-        .orderBy('opened_at', 'desc')
-        .first() as Promise<Record<string, unknown> | undefined>,
-      kx('hotel_cash_sessions')
-        .where({ restaurant_id: rid, status: 'CLOSED' })
-        .orderBy('closed_at', 'desc')
-        .limit(5) as Promise<Array<Record<string, unknown>>>,
-      kx('orders')
+    let openSession: (HotelCashSession & {
+      cashCollectedXof: number;
+      paymentsCount: number;
+      paymentsByMethod: Record<string, number>;
+      totalCollectedXof: number;
+    }) | null = null;
+
+    if (openSessionRow) {
+      const base = mapCashSession(openSessionRow);
+      const shiftPayments = (await trx('hotel_payments')
         .where({ restaurant_id: rid })
-        .whereNull('hotel_stay_id')
-        .whereNotIn('status', ['CANCELLED'])
-        .andWhereRaw('total_xof > paid_xof')
-        .orderBy('created_at', 'desc')
-        .limit(40)
-        .select(
-          'id',
-          'order_number',
-          'customer_name',
-          'order_type',
-          'status',
-          'total_xof',
-          'paid_xof',
-          'notes',
-          'created_at',
-        ) as Promise<Array<Record<string, unknown>>>,
-      kx('hotel_payments as p')
-        .leftJoin('hotel_stays as s', 's.id', 'p.stay_id')
-        .leftJoin('hotel_rooms as r', 'r.id', 's.room_id')
-        .where('p.restaurant_id', rid)
-        .orderBy('p.created_at', 'desc')
-        .limit(25)
-        .select(
-          'p.id',
-          'p.stay_id',
-          'p.amount_xof',
-          'p.method',
-          'p.reference',
-          'p.notes',
-          'p.created_at',
-          's.reference as stay_reference',
-          's.guest_name',
-          'r.number as room_number',
-        ) as Promise<Array<Record<string, unknown>>>,
-    ]);
-
-  let openSession: (HotelCashSession & {
-    cashCollectedXof: number;
-    paymentsCount: number;
-    paymentsByMethod: Record<string, number>;
-    totalCollectedXof: number;
-  }) | null = null;
-
-  if (openSessionRow) {
-    const base = mapCashSession(openSessionRow);
-    const shiftPayments = (await kx('hotel_payments')
-      .where({ restaurant_id: rid })
-      .andWhere('created_at', '>=', base.openedAt)
-      .select('method', 'amount_xof')) as Array<{
-      method: string;
-      amount_xof: number | string;
+        .andWhere('created_at', '>=', base.openedAt)
+        .select('method', 'amount_xof')) as Array<{
+        method: string;
+        amount_xof: number | string;
     }>;
 
     const paymentsByMethod: Record<string, number> = {
@@ -861,6 +864,7 @@ export async function getHotelCashierWorkspace(rid: string) {
       createdAt: String(p.created_at || ''),
     })),
   };
+  });
 }
 
 // =========================================================================
@@ -871,6 +875,7 @@ export async function createHotelPayrollEntry(
   rid: string,
   auth: AuthContext,
   input: {
+    employeeId?: string | null;
     staffName: string;
     roleLabel?: string;
     periodMonth: string;
@@ -890,26 +895,41 @@ export async function createHotelPayrollEntry(
   const deductionXof = Math.max(0, Math.round(input.deductionXof || 0));
   const netXof = Math.max(0, baseSalaryXof + bonusXof - deductionXof);
   const status = input.status === 'PAID' ? 'PAID' : 'DRAFT';
+  const cleanEmployeeId = input.employeeId ? String(input.employeeId).trim() : null;
 
-  const record = {
-    id,
-    restaurant_id: rid,
-    staff_name: input.staffName.trim(),
-    role_label: (input.roleLabel || 'Réception').trim(),
-    period_month: input.periodMonth,
-    base_salary_xof: baseSalaryXof,
-    bonus_xof: bonusXof,
-    deduction_xof: deductionXof,
-    net_xof: netXof,
-    status,
-    payment_method: (input.paymentMethod || 'TRANSFER').trim(),
-    paid_at: status === 'PAID' ? now : null,
-    notes: (input.notes || '').trim(),
-    created_at: now,
-    updated_at: now,
-  };
+  const created = await withTransaction(async (trx) => {
+    let resolvedName = input.staffName.trim();
+    let resolvedRole = (input.roleLabel || 'Réception').trim();
+    if (cleanEmployeeId) {
+      const emp = (await trx('hotel_employees')
+        .where({ id: cleanEmployeeId, restaurant_id: rid })
+        .first()) as Record<string, unknown> | undefined;
+      if (!emp) {
+        throw new AppError(404, 'Collaborateur hôtel introuvable.');
+      }
+      if (!resolvedName) resolvedName = String(emp.full_name || '');
+      if (!input.roleLabel) resolvedRole = String(emp.job_title || 'Réception');
+    }
 
-  await withTransaction(async (trx) => {
+    const record = {
+      id,
+      restaurant_id: rid,
+      employee_id: cleanEmployeeId,
+      staff_name: resolvedName,
+      role_label: resolvedRole,
+      period_month: input.periodMonth,
+      base_salary_xof: baseSalaryXof,
+      bonus_xof: bonusXof,
+      deduction_xof: deductionXof,
+      net_xof: netXof,
+      status,
+      payment_method: (input.paymentMethod || 'TRANSFER').trim(),
+      paid_at: status === 'PAID' ? now : null,
+      notes: (input.notes || '').trim(),
+      created_at: now,
+      updated_at: now,
+    };
+
     await trx('hotel_payroll_entries').insert(record);
     await recordAudit(trx, {
       actorUserId: auth.userId,
@@ -921,10 +941,11 @@ export async function createHotelPayrollEntry(
       targetId: id,
       details: `${record.staff_name} (${record.period_month}) · Net: ${netXof} XOF`,
     });
+    return record;
   });
 
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'finance', id });
-  return mapPayrollEntry(record);
+  return mapPayrollEntry(created);
 }
 
 export async function updateHotelPayrollEntry(

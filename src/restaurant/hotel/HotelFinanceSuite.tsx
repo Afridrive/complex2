@@ -36,6 +36,7 @@ import {
   type HotelB2bDocStatus,
   type HotelB2bDocType,
   type HotelB2bInvoice,
+  type HotelEmployee,
   type HotelExpenseCategory,
   type HotelFinanceWorkspaceData,
   type HotelPaymentMethod,
@@ -112,9 +113,9 @@ export function HotelFinanceSuite({
   const { notify } = useToast();
   const [data, setData] = useState<HotelFinanceWorkspaceData | null>(null);
   const [settings, setSettings] = useState<HotelSettings | null>(null);
+  const [hotelEmployees, setHotelEmployees] = useState<HotelEmployee[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [accountingScope, setAccountingScope] = useState<'HOTEL' | 'ALL'>('HOTEL');
 
   // Forms
   const today = todayIsoDate();
@@ -150,6 +151,7 @@ export function HotelFinanceSuite({
   const [cashCloseCounted, setCashCloseCounted] = useState(0);
   const [cashCloseNotes, setCashCloseNotes] = useState('');
   const [payrollForm, setPayrollForm] = useState({
+    employeeId: '',
     staffName: '',
     roleLabel: 'Réception',
     periodMonth: currentMonth,
@@ -180,11 +182,13 @@ export function HotelFinanceSuite({
     try {
       setLoading(true);
       const qs = new URLSearchParams({ from, to });
-      const [ws, st] = await Promise.all([
+      const [ws, st, empRes] = await Promise.all([
         apiFetch<HotelFinanceWorkspaceData>(`/api/restaurant/hotel/finance/workspace?${qs.toString()}`),
         apiFetch<{ settings: HotelSettings }>('/api/restaurant/hotel/settings').catch(() => ({ settings: null })),
+        apiFetch<{ employees: HotelEmployee[] }>('/api/restaurant/hotel/staff').catch(() => ({ employees: [] })),
       ]);
       setData(ws);
+      setHotelEmployees(empRes.employees || []);
       if (st.settings) {
         setSettings(st.settings);
       }
@@ -373,9 +377,12 @@ export function HotelFinanceSuite({
       setSaving(true);
       await apiFetch('/api/restaurant/hotel/finance/payroll', {
         method: 'POST',
-        body: JSON.stringify(payrollForm),
+        body: JSON.stringify({
+          ...payrollForm,
+          employeeId: payrollForm.employeeId || null,
+        }),
       });
-      setPayrollForm((p) => ({ ...p, staffName: '', bonusXof: 0, deductionXof: 0 }));
+      setPayrollForm((p) => ({ ...p, employeeId: '', staffName: '', bonusXof: 0, deductionXof: 0 }));
       notify('Fiche de paie hôtel ajoutée.', 'success');
       await refreshAll();
     } catch (err) {
@@ -1163,15 +1170,50 @@ export function HotelFinanceSuite({
       {activeSection === 'payroll' && (
         <div className="space-y-4">
           {canWrite && (
-            <form onSubmit={handleCreatePayroll} className="rounded-2xl border border-[var(--rm-border)] bg-[var(--rm-surface)] p-5 grid grid-cols-1 md:grid-cols-6 gap-3 text-xs">
-              <input required placeholder="Nom collaborateur *" value={payrollForm.staffName} onChange={(e) => setPayrollForm((p) => ({ ...p, staffName: e.target.value }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
-              <input placeholder="Poste (Réception, Ménage…)" value={payrollForm.roleLabel} onChange={(e) => setPayrollForm((p) => ({ ...p, roleLabel: e.target.value }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
-              <input type="month" required value={payrollForm.periodMonth} onChange={(e) => setPayrollForm((p) => ({ ...p, periodMonth: e.target.value }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
-              <input type="number" min={0} placeholder="Salaire base" value={payrollForm.baseSalaryXof} onChange={(e) => setPayrollForm((p) => ({ ...p, baseSalaryXof: Number(e.target.value) }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
-              <input type="number" min={0} placeholder="Prime" value={payrollForm.bonusXof} onChange={(e) => setPayrollForm((p) => ({ ...p, bonusXof: Number(e.target.value) }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
-              <button type="submit" disabled={saving} className="rounded-xl bg-[#1D2623] dark:bg-[#2E8A73] text-white font-bold px-3 py-2 cursor-pointer">
-                Enregistrer
-              </button>
+            <form onSubmit={handleCreatePayroll} className="rounded-2xl border border-[var(--rm-border)] bg-[var(--rm-surface)] p-5 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="font-bold text-[var(--rm-ink)]">Nouvelle fiche de paie hôtel</p>
+                <Link to="/app/hotel/staff" className="font-bold text-[#2E8A73] dark:text-[#56C0A6] hover:underline">
+                  Gérer l’équipe & les postes →
+                </Link>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-6 gap-3">
+                <select
+                  value={payrollForm.employeeId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    const emp = hotelEmployees.find((item) => item.id === id);
+                    if (emp) {
+                      setPayrollForm((p) => ({
+                        ...p,
+                        employeeId: emp.id,
+                        staffName: emp.fullName,
+                        roleLabel: emp.jobTitle,
+                        baseSalaryXof: emp.baseSalaryXof,
+                      }));
+                    } else {
+                      setPayrollForm((p) => ({ ...p, employeeId: '' }));
+                    }
+                  }}
+                  className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2"
+                >
+                  <option value="">Sélectionner un employé hôtel…</option>
+                  {hotelEmployees
+                    .filter((emp) => emp.employmentStatus !== 'INACTIVE')
+                    .map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.fullName} ({emp.jobTitle})
+                      </option>
+                    ))}
+                </select>
+                <input required placeholder="Nom collaborateur *" value={payrollForm.staffName} onChange={(e) => setPayrollForm((p) => ({ ...p, staffName: e.target.value }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
+                <input placeholder="Poste hôtel *" value={payrollForm.roleLabel} onChange={(e) => setPayrollForm((p) => ({ ...p, roleLabel: e.target.value }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
+                <input type="month" required value={payrollForm.periodMonth} onChange={(e) => setPayrollForm((p) => ({ ...p, periodMonth: e.target.value }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2" />
+                <input type="number" min={0} placeholder="Salaire base" value={payrollForm.baseSalaryXof} onChange={(e) => setPayrollForm((p) => ({ ...p, baseSalaryXof: Number(e.target.value) }))} className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 tabular-nums" />
+                <button type="submit" disabled={saving} className="rounded-xl bg-[#1D2623] dark:bg-[#2E8A73] text-white font-bold px-3 py-2 cursor-pointer">
+                  Enregistrer
+                </button>
+              </div>
             </form>
           )}
           <div className="rounded-2xl border border-[var(--rm-border)] bg-[var(--rm-surface)] p-5 space-y-3">
@@ -1283,43 +1325,21 @@ export function HotelFinanceSuite({
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-teal-200 dark:border-teal-800/50 bg-teal-50/70 dark:bg-teal-950/20 px-4 py-3">
             <div className="text-xs text-[var(--rm-ink)]">
               <span className="font-extrabold">
-                {accountingScope === 'HOTEL'
-                  ? 'Périmètre : Hôtel uniquement (PMS, folios, encaissements & charges hôtel)'
-                  : 'Périmètre : Consolidé (Hôtel + Restaurant)'}
+                Périmètre strict : Hôtel uniquement (PMS, folios, encaissements, paie & charges hôtel)
               </span>
             </div>
-            <div className="inline-flex rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] p-1 gap-1 text-xs">
-              <button
-                type="button"
-                data-testid="hotel-accounting-scope-hotel"
-                onClick={() => setAccountingScope('HOTEL')}
-                className={`rounded-lg px-3 py-1.5 font-bold cursor-pointer transition-colors ${
-                  accountingScope === 'HOTEL'
-                    ? 'bg-[#1D2623] dark:bg-[#2E8A73] text-white'
-                    : 'text-[var(--rm-ink-muted)] hover:text-[var(--rm-ink)]'
-                }`}
-              >
-                Hôtel uniquement
-              </button>
-              <button
-                type="button"
-                data-testid="hotel-accounting-scope-all"
-                onClick={() => setAccountingScope('ALL')}
-                className={`rounded-lg px-3 py-1.5 font-bold cursor-pointer transition-colors ${
-                  accountingScope === 'ALL'
-                    ? 'bg-[#1D2623] dark:bg-[#1F6F5C] text-white'
-                    : 'text-[var(--rm-ink-muted)] hover:text-[var(--rm-ink)]'
-                }`}
-              >
-                Consolidé (Hôtel + Resto)
-              </button>
-            </div>
+            <Link
+              to="/app/direction?tab=accounting"
+              className="text-xs font-bold text-[#1F6F5C] dark:text-[#56C0A6] hover:underline"
+            >
+              Comptabilité consolidée Groupe →
+            </Link>
           </div>
           <FinanceAccountingTab
             canWriteFinance={canWrite}
             startDate={from}
             endDate={to}
-            scope={accountingScope}
+            scope="HOTEL"
           />
         </div>
       )}

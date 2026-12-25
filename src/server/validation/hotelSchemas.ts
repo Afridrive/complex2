@@ -2,7 +2,16 @@ import { z } from 'zod';
 
 const isoDateSchema = z
   .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Format de date invalide (attendu YYYY-MM-DD).');
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Format de date invalide (attendu YYYY-MM-DD).')
+  .refine((val) => {
+    const [y, m, d] = val.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return (
+      dt.getUTCFullYear() === y &&
+      dt.getUTCMonth() === m - 1 &&
+      dt.getUTCDate() === d
+    );
+  }, 'Date calendaire invalide.');
 
 export const hotelRoomStatusSchema = z.enum([
   'AVAILABLE',
@@ -22,6 +31,7 @@ export const hotelStayStatusSchema = z.enum([
 
 export const hotelFolioCategorySchema = z.enum([
   'ROOM_NIGHT',
+  'CITY_TAX',
   'MINIBAR',
   'BREAKFAST',
   'ROOM_SERVICE',
@@ -63,7 +73,7 @@ export const createHotelRoomSchema = z.object({
 export const updateHotelRoomSchema = createHotelRoomSchema.partial();
 
 export const updateHotelHousekeepingSchema = z.object({
-  status: z.enum(['AVAILABLE', 'DIRTY', 'CLEANING', 'MAINTENANCE']),
+  status: z.enum(['AVAILABLE', 'DIRTY', 'CLEANING', 'INSPECTION', 'MAINTENANCE']),
   housekeepingNote: z.string().trim().max(500).optional(),
 });
 
@@ -84,6 +94,32 @@ export const listHotelStaysQuerySchema = z.object({
   to: isoDateSchema.optional(),
 });
 
+export const hotelAvailabilityConflictQuerySchema = z
+  .object({
+    roomId: z.string().trim().min(1).max(120),
+    checkIn: isoDateSchema,
+    checkOut: isoDateSchema,
+    excludeStayId: z.string().trim().max(120).optional(),
+  })
+  .refine((data) => data.checkOut > data.checkIn, {
+    message: 'La date de départ doit être postérieure à la date d’arrivée.',
+  });
+
+export const createHotelRoomBlockSchema = z
+  .object({
+    roomId: z.string().trim().min(1, 'Chambre requise.').max(120),
+    startDate: isoDateSchema,
+    endDate: isoDateSchema,
+    reason: z.string().trim().min(2).max(240).default('Maintenance / blocage'),
+  })
+  .refine((data) => data.endDate > data.startDate, {
+    message: 'La date de fin de blocage doit être postérieure à la date de début.',
+  });
+
+export const cancelHotelStaySchema = z.object({
+  reason: z.string().trim().max(400).optional().default(''),
+});
+
 export const createHotelStaySchema = z
   .object({
     roomId: z.string().trim().min(1, 'Chambre requise.').max(120),
@@ -100,14 +136,50 @@ export const createHotelStaySchema = z
     checkInDate: isoDateSchema,
     checkOutDate: isoDateSchema,
     nightlyRateXof: z.coerce.number().int().min(0).max(50_000_000).optional(),
+    overrideNightlyRateXof: z.coerce.number().int().min(0).max(50_000_000).optional().nullable(),
+    manualDiscountXof: z.coerce.number().int().min(0).max(50_000_000).optional().default(0),
+    manualDiscountReason: z.string().trim().max(200).optional().default(''),
     source: z.string().trim().max(40).optional().default('DIRECT'),
     boardPlan: z.enum(['RO', 'BB', 'HB', 'FB']).optional().default('RO'),
     guestId: z.string().trim().max(120).optional().nullable(),
     companyId: z.string().trim().max(120).optional().nullable(),
     promoCode: z.string().trim().max(60).optional().default(''),
     discountXof: z.coerce.number().int().min(0).max(50_000_000).optional().default(0),
+    idempotencyKey: z.string().trim().max(120).optional().nullable(),
     notes: z.string().trim().max(1000).optional().default(''),
     checkInNow: z.boolean().optional().default(false),
+    depositAmountXof: z.coerce.number().int().min(0).max(50_000_000).optional().default(0),
+    depositMethod: hotelPaymentMethodSchema.optional().default('CASH'),
+  })
+  .refine((data) => data.checkOutDate > data.checkInDate, {
+    message: 'La date de départ doit être postérieure à la date d’arrivée.',
+  });
+
+export const createMultiRoomStaySchema = z
+  .object({
+    roomIds: z.array(z.string().trim().min(1).max(120)).min(2, 'Sélectionnez au moins 2 chambres.').max(20),
+    guestName: z.string().trim().min(2, 'Nom du client requis.').max(160),
+    guestPhone: z.string().trim().max(60).optional().default(''),
+    guestEmail: z
+      .union([z.string().trim().email('Email client invalide.'), z.literal('')])
+      .optional()
+      .default(''),
+    guestIdType: z.string().trim().max(40).optional().default(''),
+    guestIdNumber: z.string().trim().max(80).optional().default(''),
+    adults: z.coerce.number().int().min(1).max(20).optional().default(1),
+    children: z.coerce.number().int().min(0).max(20).optional().default(0),
+    checkInDate: isoDateSchema,
+    checkOutDate: isoDateSchema,
+    overrideNightlyRateXof: z.coerce.number().int().min(0).max(50_000_000).optional().nullable(),
+    manualDiscountXof: z.coerce.number().int().min(0).max(50_000_000).optional().default(0),
+    manualDiscountReason: z.string().trim().max(200).optional().default(''),
+    source: z.string().trim().max(40).optional().default('DIRECT'),
+    boardPlan: z.enum(['RO', 'BB', 'HB', 'FB']).optional().default('RO'),
+    guestId: z.string().trim().max(120).optional().nullable(),
+    companyId: z.string().trim().max(120).optional().nullable(),
+    promoCode: z.string().trim().max(60).optional().default(''),
+    idempotencyKey: z.string().trim().max(120).optional().nullable(),
+    notes: z.string().trim().max(1000).optional().default(''),
     depositAmountXof: z.coerce.number().int().min(0).max(50_000_000).optional().default(0),
     depositMethod: hotelPaymentMethodSchema.optional().default('CASH'),
   })
@@ -129,6 +201,10 @@ export const updateHotelStaySchema = z.object({
   checkInDate: isoDateSchema.optional(),
   checkOutDate: isoDateSchema.optional(),
   nightlyRateXof: z.coerce.number().int().min(0).max(50_000_000).optional(),
+  overrideNightlyRateXof: z.coerce.number().int().min(0).max(50_000_000).optional().nullable(),
+  manualDiscountXof: z.coerce.number().int().min(0).max(50_000_000).optional(),
+  manualDiscountReason: z.string().trim().max(200).optional(),
+  promoCode: z.string().trim().max(60).optional(),
   boardPlan: z.enum(['RO', 'BB', 'HB', 'FB']).optional(),
   guestId: z.string().trim().max(120).optional().nullable(),
   companyId: z.string().trim().max(120).optional().nullable(),
@@ -299,9 +375,37 @@ export const hotelPriceQuoteQuerySchema = z.object({
   checkOutDate: isoDateSchema,
   promoCode: z.string().trim().max(60).optional(),
   companyId: z.string().trim().max(120).optional(),
+  overrideNightlyRateXof: z.coerce.number().int().min(0).max(50_000_000).optional(),
+  manualDiscountXof: z.coerce.number().int().min(0).max(50_000_000).optional(),
 });
 
 // Maintenance tickets
+const safeAttachmentUrlSchema = z
+  .string()
+  .trim()
+  .max(2_000_000)
+  .refine(
+    (v) =>
+      v === '' ||
+      /^https?:\/\//i.test(v) ||
+      v.startsWith('/') ||
+      /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(v),
+    'URL de pièce jointe ou image invalide.',
+  );
+
+const maintenanceAttachmentSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  url: safeAttachmentUrlSchema,
+  mimeType: z.string().trim().max(80).optional(),
+});
+
+const maintenancePartSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  quantity: z.coerce.number().int().min(1).max(10_000),
+  unitCostXof: z.coerce.number().int().min(0).max(50_000_000),
+  inventoryItemId: z.string().trim().max(120).optional().nullable(),
+});
+
 export const createHotelMaintenanceTicketSchema = z.object({
   roomId: z.string().trim().min(1, 'Chambre requise.').max(120),
   title: z.string().trim().min(2, 'Titre requis.').max(200),
@@ -312,7 +416,12 @@ export const createHotelMaintenanceTicketSchema = z.object({
     .default('OTHER'),
   priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional().default('MEDIUM'),
   assignedTo: z.string().trim().max(120).optional().default(''),
-  photoUrl: z.string().trim().max(500).optional().default(''),
+  assignedEmployeeId: z.string().trim().max(120).optional().nullable(),
+  photoUrl: safeAttachmentUrlSchema.optional().default(''),
+  attachments: z.array(maintenanceAttachmentSchema).max(6).optional().default([]),
+  slaDueAt: z.string().trim().max(40).optional().nullable(),
+  laborCostXof: z.coerce.number().int().min(0).max(100_000_000).optional().default(0),
+  partsUsed: z.array(maintenancePartSchema).max(30).optional().default([]),
   blockRoom: z.boolean().optional().default(false),
 });
 
@@ -323,8 +432,20 @@ export const updateHotelMaintenanceTicketSchema = z.object({
   priority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional(),
   status: z.enum(['OPEN', 'IN_PROGRESS', 'RESOLVED']).optional(),
   assignedTo: z.string().trim().max(120).optional(),
+  assignedEmployeeId: z.string().trim().max(120).optional().nullable(),
+  photoUrl: safeAttachmentUrlSchema.optional(),
+  attachments: z.array(maintenanceAttachmentSchema).max(6).optional(),
+  slaDueAt: z.string().trim().max(40).optional().nullable(),
+  laborCostXof: z.coerce.number().int().min(0).max(100_000_000).optional(),
+  partsUsed: z.array(maintenancePartSchema).max(30).optional(),
+  resolutionNotes: z.string().trim().max(1000).optional(),
   blockRoom: z.boolean().optional(),
-  releaseRoomStatus: z.enum(['AVAILABLE', 'DIRTY']).optional(),
+  releaseRoomStatus: z.enum(['AVAILABLE', 'DIRTY', 'INSPECTION']).optional(),
+});
+
+export const validateMaintenanceReturnSchema = z.object({
+  releaseRoomStatus: z.enum(['DIRTY', 'INSPECTION', 'AVAILABLE']),
+  resolutionNotes: z.string().trim().max(1000).optional(),
 });
 
 // Stocks hôtel, linge & minibar
@@ -467,6 +588,7 @@ export const closeHotelCashSessionSchema = z.object({
 
 // Personnel & paie hôtel (isolés)
 export const createHotelPayrollSchema = z.object({
+  employeeId: z.string().trim().max(120).optional().nullable(),
   staffName: z.string().trim().min(2, 'Nom du collaborateur requis.').max(160),
   roleLabel: z.string().trim().max(100).optional().default('Réception'),
   periodMonth: z.string().regex(/^\d{4}-\d{2}$/, 'Format mois attendu YYYY-MM.'),
@@ -601,4 +723,224 @@ export const createInterEntityRequestSchema = z.object({
 export const updateInterEntityRequestSchema = z.object({
   status: z.enum(['OPEN', 'ACKNOWLEDGED', 'DONE', 'CANCELLED']),
 });
+
+// =========================================================================
+// PERSONNEL HÔTELIER DÉDIÉ (STRICTEMENT ISOLÉ DU RESTAURANT)
+// =========================================================================
+
+export const hotelStaffDepartmentSchema = z.enum([
+  'DIRECTION',
+  'RECEPTION',
+  'NIGHT_AUDIT',
+  'HOUSEKEEPING',
+  'CONCIERGE',
+  'MAINTENANCE',
+  'SECURITY',
+  'COMMERCIAL',
+  'SPA_LEISURE',
+]);
+
+export const hotelContractTypeSchema = z.enum([
+  'CDI',
+  'CDD',
+  'STAGE',
+  'EXTRA',
+  'INTERIM',
+]);
+
+export const hotelEmploymentStatusSchema = z.enum([
+  'ACTIVE',
+  'ON_LEAVE',
+  'INACTIVE',
+]);
+
+const optionalEmailField = z
+  .string()
+  .trim()
+  .max(160)
+  .refine((v) => v === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), 'Adresse e-mail invalide.')
+  .optional()
+  .default('');
+
+export const hotelAccessRoleSchema = z.enum(['MANAGER', 'CASHIER', 'WAITER']);
+
+export const createHotelEmployeeSchema = z.object({
+  matricule: z.string().trim().max(40).optional().default(''),
+  fullName: z.string().trim().min(2, 'Nom complet requis.').max(160),
+  department: hotelStaffDepartmentSchema,
+  jobTitle: z.string().trim().min(2, 'Poste hôtel requis.').max(120),
+  contractType: hotelContractTypeSchema.optional().default('CDI'),
+  employmentStatus: hotelEmploymentStatusSchema.optional().default('ACTIVE'),
+  baseSalaryXof: z.coerce.number().int().min(0).max(500_000_000).optional().default(0),
+  shiftLabel: z.string().trim().max(80).optional().default(''),
+  phone: z.string().trim().max(60).optional().default(''),
+  email: optionalEmailField,
+  hireDate: z
+    .string()
+    .trim()
+    .max(20)
+    .refine((v) => v === '' || /^\d{4}-\d{2}-\d{2}$/.test(v), 'Date d’embauche invalide (YYYY-MM-DD).')
+    .optional()
+    .default(''),
+  emergencyContact: z.string().trim().max(160).optional().default(''),
+  notes: z.string().trim().max(1000).optional().default(''),
+  // Optional hotel-only PMS login account creation
+  createAccess: z.boolean().optional().default(false),
+  accessUsername: z.string().trim().max(40).optional().default(''),
+  accessRole: hotelAccessRoleSchema.optional().default('CASHIER'),
+  accessPassword: z.string().max(120).optional().default(''),
+  accessPin: z.string().trim().max(6).optional().default(''),
+  accessPermissions: z.array(z.string().trim().max(40)).max(20).optional(),
+});
+
+export const updateHotelEmployeeSchema = z.object({
+  matricule: z.string().trim().max(40).optional(),
+  fullName: z.string().trim().min(2, 'Nom complet requis.').max(160).optional(),
+  department: hotelStaffDepartmentSchema.optional(),
+  jobTitle: z.string().trim().min(2, 'Poste hôtel requis.').max(120).optional(),
+  contractType: hotelContractTypeSchema.optional(),
+  employmentStatus: hotelEmploymentStatusSchema.optional(),
+  baseSalaryXof: z.coerce.number().int().min(0).max(500_000_000).optional(),
+  shiftLabel: z.string().trim().max(80).optional(),
+  phone: z.string().trim().max(60).optional(),
+  email: z
+    .string()
+    .trim()
+    .max(160)
+    .refine((v) => v === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), 'Adresse e-mail invalide.')
+    .optional(),
+  hireDate: z
+    .string()
+    .trim()
+    .max(20)
+    .refine((v) => v === '' || /^\d{4}-\d{2}-\d{2}$/.test(v), 'Date d’embauche invalide (YYYY-MM-DD).')
+    .optional(),
+  emergencyContact: z.string().trim().max(160).optional(),
+  notes: z.string().trim().max(1000).optional(),
+});
+
+export const upsertHotelEmployeeAccessSchema = z.object({
+  username: z.string().trim().max(40).optional(),
+  email: z
+    .string()
+    .trim()
+    .max(160)
+    .refine((v) => v === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), 'Adresse e-mail invalide.')
+    .optional(),
+  role: hotelAccessRoleSchema.optional(),
+  password: z.string().max(120).optional(),
+  pin: z.string().trim().max(6).optional(),
+  status: z.enum(['ACTIVE', 'SUSPENDED']).optional(),
+  customPermissions: z.array(z.string().trim().max(40)).max(20).optional(),
+});
+
+// =========================================================================
+// OPÉRATIONS HÔTELIÈRES PRO (HOUSEKEEPING, QUALITÉ, OBJETS OUBLIÉS, COMPLEXE)
+// =========================================================================
+
+const checklistItemSchema = z.object({
+  label: z.string().trim().min(1).max(160),
+  checked: z.boolean(),
+});
+
+export const createHousekeepingTaskSchema = z.object({
+  roomId: z.string().trim().min(1, 'Chambre requise.').max(120),
+  scheduledDate: isoDateSchema.optional(),
+  taskType: z
+    .enum(['CHECKOUT', 'STAYOVER', 'DEEP_CLEAN', 'TURNDOWN', 'INSPECTION'])
+    .optional()
+    .default('CHECKOUT'),
+  priority: z
+    .enum(['LOW', 'NORMAL', 'HIGH', 'VIP', 'ARRIVAL_URGENT'])
+    .optional()
+    .default('NORMAL'),
+  assignedEmployeeId: z.string().trim().max(120).optional().nullable(),
+  assignedName: z.string().trim().max(160).optional(),
+  notes: z.string().trim().max(600).optional(),
+  checklist: z.array(checklistItemSchema).max(20).optional(),
+});
+
+export const updateHousekeepingTaskSchema = z.object({
+  status: z.enum(['DIRTY', 'CLEANING', 'INSPECTION', 'AVAILABLE', 'CANCELLED']).optional(),
+  priority: z.enum(['LOW', 'NORMAL', 'HIGH', 'VIP', 'ARRIVAL_URGENT']).optional(),
+  taskType: z.enum(['CHECKOUT', 'STAYOVER', 'DEEP_CLEAN', 'TURNDOWN', 'INSPECTION']).optional(),
+  scheduledDate: isoDateSchema.optional(),
+  assignedEmployeeId: z.string().trim().max(120).optional().nullable(),
+  assignedName: z.string().trim().max(160).optional(),
+  checklist: z.array(checklistItemSchema).max(20).optional(),
+  notes: z.string().trim().max(600).optional(),
+});
+
+export const inspectHousekeepingTaskSchema = z.object({
+  passed: z.boolean(),
+  qualityScore: z.coerce.number().int().min(0).max(100).optional(),
+  inspectionNotes: z.string().trim().max(600).optional(),
+  checklist: z.array(checklistItemSchema).max(20).optional(),
+});
+
+export const reportHousekeepingAnomalySchema = z.object({
+  anomalyNotes: z.string().trim().min(2, 'Décrivez l’anomalie constatée.').max(600),
+  createMaintenanceTicket: z.boolean().optional().default(false),
+  maintenanceCategory: z
+    .enum(['PLUMBING', 'ELECTRICAL', 'AC', 'LOCK', 'FURNITURE', 'OTHER'])
+    .optional(),
+  maintenancePriority: z.enum(['LOW', 'MEDIUM', 'HIGH', 'URGENT']).optional(),
+  blockRoom: z.boolean().optional().default(false),
+});
+
+export const createLostAndFoundSchema = z.object({
+  roomId: z.string().trim().max(120).optional().nullable(),
+  category: z
+    .enum(['ELECTRONICS', 'CLOTHING', 'DOCUMENTS', 'JEWELRY', 'LUGGAGE', 'OTHER'])
+    .optional()
+    .default('OTHER'),
+  itemName: z.string().trim().min(2, 'Nom de l’objet requis.').max(200),
+  description: z.string().trim().max(600).optional(),
+  storageLocation: z.string().trim().max(160).optional(),
+  guestName: z.string().trim().max(160).optional(),
+  photoUrl: safeAttachmentUrlSchema.optional(),
+});
+
+export const updateLostAndFoundSchema = z.object({
+  status: z.enum(['FOUND', 'CLAIMED', 'DISPOSED']).optional(),
+  storageLocation: z.string().trim().max(160).optional(),
+  guestName: z.string().trim().max(160).optional(),
+  claimedNotes: z.string().trim().max(600).optional(),
+});
+
+export const upsertComplexCatalogItemSchema = z.object({
+  id: z.string().trim().max(120).optional(),
+  category: z.enum(['ROOM_SERVICE', 'LAUNDRY', 'SPA', 'POOL', 'ACTIVITY', 'EVENT', 'OTHER']),
+  name: z.string().trim().min(2, 'Libellé requis.').max(180),
+  description: z.string().trim().max(600).optional(),
+  unitPriceXof: z.coerce.number().int().min(0).max(100_000_000),
+  unitLabel: z.string().trim().max(40).optional(),
+});
+
+export const createComplexServiceOrderSchema = z.object({
+  catalogItemId: z.string().trim().max(120).optional().nullable(),
+  category: z.enum(['ROOM_SERVICE', 'LAUNDRY', 'SPA', 'POOL', 'ACTIVITY', 'EVENT', 'OTHER']),
+  roomId: z.string().trim().max(120).optional().nullable(),
+  stayId: z.string().trim().max(120).optional().nullable(),
+  guestName: z.string().trim().max(160).optional(),
+  title: z.string().trim().min(2, 'Libellé prestation requis.').max(200),
+  notes: z.string().trim().max(600).optional(),
+  quantity: z.coerce.number().int().min(1).max(500).default(1),
+  unitPriceXof: z.coerce.number().int().min(0).max(100_000_000),
+  scheduledAt: z.string().trim().max(40).optional().nullable(),
+  assignedTo: z.string().trim().max(160).optional(),
+  billToFolioNow: z.boolean().optional().default(false),
+});
+
+export const updateComplexServiceOrderSchema = z.object({
+  status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED']).optional(),
+  assignedTo: z.string().trim().max(160).optional(),
+  notes: z.string().trim().max(600).optional(),
+  scheduledAt: z.string().trim().max(40).optional().nullable(),
+});
+
+export const billComplexOrderToFolioSchema = z.object({
+  stayId: z.string().trim().max(120).optional(),
+});
+
 

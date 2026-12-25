@@ -1,4 +1,3 @@
-import { getKnex } from '../../knex.ts';
 import { generateId, withTransaction } from '../../db.ts';
 import { type AuthContext, recordAudit } from '../../auth.ts';
 import { broadcastRestaurantEvent } from '../../ws.ts';
@@ -133,22 +132,23 @@ export async function getBreakfastForecast(
   rid: string,
 ): Promise<BreakfastForecastDay[]> {
   assertTenantId(rid);
-  const kx = getKnex();
   const today = new Date().toISOString().slice(0, 10);
   const tomorrow = addDaysIso(today, 1);
 
-  const stays = (await kx('hotel_stays')
-    .where('restaurant_id', rid)
-    .whereIn('status', ['CHECKED_IN', 'RESERVED'])
-    .andWhere('check_in_date', '<=', tomorrow)
-    .andWhere('check_out_date', '>=', today)
-    .select(
-      'check_in_date',
-      'check_out_date',
-      'adults',
-      'children',
-      'status',
-    )) as Array<{
+  const stays = (await withTransaction((trx) =>
+    trx('hotel_stays')
+      .where('restaurant_id', rid)
+      .whereIn('status', ['CHECKED_IN', 'RESERVED'])
+      .andWhere('check_in_date', '<=', tomorrow)
+      .andWhere('check_out_date', '>=', today)
+      .select(
+        'check_in_date',
+        'check_out_date',
+        'adults',
+        'children',
+        'status',
+      ),
+  )) as Array<{
     check_in_date: string;
     check_out_date: string;
     adults: number;
@@ -200,20 +200,21 @@ export async function listInterEntityRequests(
   filters?: { status?: string; direction?: string },
 ): Promise<InterEntityRequest[]> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const qb = kx('inter_entity_requests').where('restaurant_id', rid);
-  if (filters?.status) qb.andWhere('status', filters.status);
-  if (filters?.direction) qb.andWhere('direction', filters.direction);
-  const rows = (await qb
-    .orderByRaw(
-      "CASE status WHEN 'OPEN' THEN 0 WHEN 'ACKNOWLEDGED' THEN 1 WHEN 'DONE' THEN 2 ELSE 3 END ASC",
-    )
-    .orderByRaw(
-      "CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 ELSE 2 END ASC",
-    )
-    .orderBy('created_at', 'desc')
-    .limit(150)) as Array<Record<string, unknown>>;
-  return rows.map(mapRequestRow);
+  return withTransaction(async (trx) => {
+    const qb = trx('inter_entity_requests').where('restaurant_id', rid);
+    if (filters?.status) qb.andWhere('status', filters.status);
+    if (filters?.direction) qb.andWhere('direction', filters.direction);
+    const rows = (await qb
+      .orderByRaw(
+        "CASE status WHEN 'OPEN' THEN 0 WHEN 'ACKNOWLEDGED' THEN 1 WHEN 'DONE' THEN 2 ELSE 3 END ASC",
+      )
+      .orderByRaw(
+        "CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 ELSE 2 END ASC",
+      )
+      .orderBy('created_at', 'desc')
+      .limit(150)) as Array<Record<string, unknown>>;
+    return rows.map(mapRequestRow);
+  });
 }
 
 export async function createInterEntityRequest(
@@ -540,7 +541,6 @@ export async function getComplexDirectionOverview(
 
   const fromTs = `${from}T00:00:00.000Z`;
   const toTs = `${to}T23:59:59.999Z`;
-  const kx = getKnex();
 
   // First sync hotel accounting via HOTEL scope call, then read RESTAURANT & ALL consistently
   const hotelAccWs = await getAccountingWorkspace(rid, {
@@ -554,11 +554,7 @@ export async function getComplexDirectionOverview(
     hotelFinance,
     breakfastForecast,
     requests,
-    settlementRows,
-    orderRows,
-    transferRows,
-    roomsRows,
-    pendingServiceReqRow,
+    [settlementRows, orderRows, transferRows, roomsRows, pendingServiceReqRow],
   ] = await Promise.all([
     getAccountingWorkspace(rid, {
       startDate: from,
@@ -573,46 +569,50 @@ export async function getComplexDirectionOverview(
     getHotelFinanceSummary(rid, { from, to }),
     getBreakfastForecast(rid),
     listInterEntityRequests(rid),
-    kx('intercompany_settlements')
-      .where('restaurant_id', rid)
-      .orderBy('settlement_date', 'desc')
-      .orderBy('created_at', 'desc')
-      .limit(100),
-    kx('orders')
-      .where('restaurant_id', rid)
-      .whereNot('status', 'CANCELLED')
-      .andWhere('created_at', '>=', fromTs)
-      .andWhere('created_at', '<=', toTs)
-      .select('total_xof', 'hotel_stay_id'),
-    kx('orders as o')
-      .leftJoin('hotel_stays as s', 's.id', 'o.hotel_stay_id')
-      .where('o.restaurant_id', rid)
-      .whereNotNull('o.hotel_stay_id')
-      .whereNot('o.status', 'CANCELLED')
-      .select(
-        'o.id as order_id',
-        'o.order_number',
-        'o.hotel_stay_id',
-        'o.hotel_room_number',
-        'o.hotel_service_label',
-        'o.total_xof',
-        'o.hotel_charge_status',
-        'o.hotel_retroceded_at',
-        'o.created_at',
-        's.reference as stay_reference',
-        's.guest_name',
-      )
-      .orderByRaw('CASE WHEN o.hotel_retroceded_at IS NULL THEN 0 ELSE 1 END ASC')
-      .orderBy('o.created_at', 'desc')
-      .limit(200),
-    kx('hotel_rooms')
-      .where({ restaurant_id: rid, active: 1 })
-      .select('status'),
-    kx('hotel_service_requests')
-      .where('restaurant_id', rid)
-      .whereIn('status', ['PENDING', 'IN_PROGRESS'])
-      .count<{ count: number | string }>({ count: '*' })
-      .first(),
+    withTransaction((trx) =>
+      Promise.all([
+        trx('intercompany_settlements')
+          .where('restaurant_id', rid)
+          .orderBy('settlement_date', 'desc')
+          .orderBy('created_at', 'desc')
+          .limit(100),
+        trx('orders')
+          .where('restaurant_id', rid)
+          .whereNot('status', 'CANCELLED')
+          .andWhere('created_at', '>=', fromTs)
+          .andWhere('created_at', '<=', toTs)
+          .select('total_xof', 'hotel_stay_id'),
+        trx('orders as o')
+          .leftJoin('hotel_stays as s', 's.id', 'o.hotel_stay_id')
+          .where('o.restaurant_id', rid)
+          .whereNotNull('o.hotel_stay_id')
+          .whereNot('o.status', 'CANCELLED')
+          .select(
+            'o.id as order_id',
+            'o.order_number',
+            'o.hotel_stay_id',
+            'o.hotel_room_number',
+            'o.hotel_service_label',
+            'o.total_xof',
+            'o.hotel_charge_status',
+            'o.hotel_retroceded_at',
+            'o.created_at',
+            's.reference as stay_reference',
+            's.guest_name',
+          )
+          .orderByRaw('CASE WHEN o.hotel_retroceded_at IS NULL THEN 0 ELSE 1 END ASC')
+          .orderBy('o.created_at', 'desc')
+          .limit(200),
+        trx('hotel_rooms')
+          .where({ restaurant_id: rid, active: 1 })
+          .select('status'),
+        trx('hotel_service_requests')
+          .where('restaurant_id', rid)
+          .whereIn('status', ['PENDING', 'IN_PROGRESS'])
+          .count<{ count: number | string }>({ count: '*' })
+          .first(),
+      ]),
+    ),
   ]);
 
   const restaurantAcc = toAccountingSnapshot(restaurantAccWs);
@@ -728,38 +728,39 @@ export async function getComplexDirectionOverview(
 
 export async function getComplexLivePulse(rid: string): Promise<ComplexLivePulse> {
   assertTenantId(rid);
-  const kx = getKnex();
   const today = new Date().toISOString().slice(0, 10);
   const dayStart = `${today}T00:00:00.000Z`;
   const dayEnd = `${today}T23:59:59.999Z`;
 
   const [roomsRows, staysRows, todayOrdersRows, pendingOrdersRow, todayHotelPaymentsRow] =
-    await Promise.all([
-      kx('hotel_rooms')
-        .where({ restaurant_id: rid, active: 1 })
-        .select('status'),
-      kx('hotel_stays')
-        .where('restaurant_id', rid)
-        .whereIn('status', ['RESERVED', 'CHECKED_IN', 'CHECKED_OUT'])
-        .select('status', 'check_in_date', 'check_out_date', 'total_charges_xof', 'total_paid_xof'),
-      kx('orders')
-        .where('restaurant_id', rid)
-        .whereNot('status', 'CANCELLED')
-        .andWhere('created_at', '>=', dayStart)
-        .andWhere('created_at', '<=', dayEnd)
-        .select('total_xof', 'paid_xof', 'hotel_stay_id'),
-      kx('orders')
-        .where('restaurant_id', rid)
-        .whereIn('status', ['PENDING', 'PREPARING', 'READY'])
-        .count<{ count: string | number }>({ count: '*' })
-        .first(),
-      kx('hotel_payments')
-        .where('restaurant_id', rid)
-        .andWhere('created_at', '>=', dayStart)
-        .andWhere('created_at', '<=', dayEnd)
-        .sum<{ total: string | number | null }>({ total: 'amount_xof' })
-        .first(),
-    ]);
+    await withTransaction((trx) =>
+      Promise.all([
+        trx('hotel_rooms')
+          .where({ restaurant_id: rid, active: 1 })
+          .select('status'),
+        trx('hotel_stays')
+          .where('restaurant_id', rid)
+          .whereIn('status', ['RESERVED', 'CHECKED_IN', 'CHECKED_OUT'])
+          .select('status', 'check_in_date', 'check_out_date', 'total_charges_xof', 'total_paid_xof'),
+        trx('orders')
+          .where('restaurant_id', rid)
+          .whereNot('status', 'CANCELLED')
+          .andWhere('created_at', '>=', dayStart)
+          .andWhere('created_at', '<=', dayEnd)
+          .select('total_xof', 'paid_xof', 'hotel_stay_id'),
+        trx('orders')
+          .where('restaurant_id', rid)
+          .whereIn('status', ['PENDING', 'PREPARING', 'READY'])
+          .count<{ count: string | number }>({ count: '*' })
+          .first(),
+        trx('hotel_payments')
+          .where('restaurant_id', rid)
+          .andWhere('created_at', '>=', dayStart)
+          .andWhere('created_at', '<=', dayEnd)
+          .sum<{ total: string | number | null }>({ total: 'amount_xof' })
+          .first(),
+      ]),
+    );
 
   const rooms = roomsRows as Array<{ status: string }>;
   const totalRooms = rooms.length;

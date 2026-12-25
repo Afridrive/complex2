@@ -8,6 +8,11 @@ import * as m006 from '../migrations/0006_hotel_suite.ts';
 import * as m007 from '../migrations/0007_hotel_restaurant_bridge.ts';
 import * as m008 from '../migrations/0008_intercompany_complex.ts';
 import * as m009 from '../migrations/0009_room_charge_signature.ts';
+import * as m010 from '../migrations/0010_hotel_staff_separation.ts';
+import * as m010Rls from '../migrations/0010_multi_tenant_rls_and_fks.ts';
+import * as m011 from '../migrations/0011_hotel_booking_reliability.ts';
+import * as m012 from '../migrations/0012_hotel_pricing_traceability.ts';
+import * as m013 from '../migrations/0013_hotel_operations_pro.ts';
 
 export const STATIC_MIGRATIONS: Record<string, Knex.Migration> = {
   '0001_initial_schema.ts': m001,
@@ -19,6 +24,11 @@ export const STATIC_MIGRATIONS: Record<string, Knex.Migration> = {
   '0007_hotel_restaurant_bridge.ts': m007,
   '0008_intercompany_complex.ts': m008,
   '0009_room_charge_signature.ts': m009,
+  '0010_hotel_staff_separation.ts': m010,
+  '0010_multi_tenant_rls_and_fks.ts': m010Rls,
+  '0011_hotel_booking_reliability.ts': m011,
+  '0012_hotel_pricing_traceability.ts': m012,
+  '0013_hotel_operations_pro.ts': m013,
 };
 
 const MIGRATION_NAMES = Object.keys(STATIC_MIGRATIONS).sort();

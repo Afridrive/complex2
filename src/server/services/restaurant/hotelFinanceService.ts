@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { type AuthContext, recordAudit } from '../../auth.ts';
-import { getKnex, withTransaction } from '../../knex.ts';
+import { withTransaction } from '../../knex.ts';
 import { broadcastRestaurantEvent } from '../../ws.ts';
 import { AppError } from '../errors.ts';
 import { assertTenantId, escapeCsvCell } from './shared.ts';
@@ -78,18 +78,19 @@ export async function listHotelExpenses(
   filters: { from?: string; to?: string; category?: HotelExpenseCategory } = {},
 ): Promise<HotelExpense[]> {
   assertTenantId(rid);
-  const kx = getKnex();
-  let query = kx('hotel_expenses')
-    .where({ restaurant_id: rid })
-    .orderBy('expense_date', 'desc')
-    .orderBy('created_at', 'desc');
+  return withTransaction(async (trx) => {
+    let query = trx('hotel_expenses')
+      .where({ restaurant_id: rid })
+      .orderBy('expense_date', 'desc')
+      .orderBy('created_at', 'desc');
 
-  if (filters.from) query = query.andWhere('expense_date', '>=', filters.from);
-  if (filters.to) query = query.andWhere('expense_date', '<=', filters.to);
-  if (filters.category) query = query.andWhere('category', filters.category);
+    if (filters.from) query = query.andWhere('expense_date', '>=', filters.from);
+    if (filters.to) query = query.andWhere('expense_date', '<=', filters.to);
+    if (filters.category) query = query.andWhere('category', filters.category);
 
-  const rows = (await query) as Array<Record<string, unknown>>;
-  return rows.map(mapExpenseRow);
+    const rows = (await query) as Array<Record<string, unknown>>;
+    return rows.map(mapExpenseRow);
+  });
 }
 
 export async function createHotelExpense(
@@ -240,8 +241,6 @@ export async function getHotelFinanceSummary(
   const fromTs = `${from}T00:00:00.000Z`;
   const toTs = `${to}T23:59:59.999Z`;
   const daysCount = countDaysInclusive(from, to);
-  const kx = getKnex();
-
   const [
     roomsRows,
     folioRows,
@@ -249,71 +248,73 @@ export async function getHotelFinanceSummary(
     expenseRows,
     periodStaysRows,
     pendingStaysRows,
-  ] = await Promise.all([
-    kx('hotel_rooms')
-      .where({ restaurant_id: rid, active: 1 })
-      .select('id', 'status'),
-    kx('hotel_folio_items as f')
-      .join('hotel_stays as s', 's.id', 'f.stay_id')
-      .where('f.restaurant_id', rid)
-      .whereNotIn('s.status', ['CANCELLED', 'NO_SHOW'])
-      .andWhere('f.created_at', '>=', fromTs)
-      .andWhere('f.created_at', '<=', toTs)
-      .select('f.category', 'f.total_xof', 'f.quantity', 's.room_type_id'),
-    kx('hotel_payments as p')
-      .leftJoin('hotel_stays as s', 's.id', 'p.stay_id')
-      .leftJoin('hotel_rooms as r', 'r.id', 's.room_id')
-      .where('p.restaurant_id', rid)
-      .andWhere('p.created_at', '>=', fromTs)
-      .andWhere('p.created_at', '<=', toTs)
-      .select(
-        'p.id',
-        'p.stay_id',
-        'p.amount_xof',
-        'p.method',
-        'p.reference',
-        'p.notes',
-        'p.created_at',
-        's.reference as stay_reference',
-        's.guest_name',
-        'r.number as room_number',
-      )
-      .orderBy('p.created_at', 'desc'),
-    kx('hotel_expenses')
-      .where({ restaurant_id: rid })
-      .andWhere('expense_date', '>=', from)
-      .andWhere('expense_date', '<=', to)
-      .orderBy('expense_date', 'desc')
-      .orderBy('created_at', 'desc'),
-    kx('hotel_stays as s')
-      .leftJoin('hotel_room_types as rt', 'rt.id', 's.room_type_id')
-      .where('s.restaurant_id', rid)
-      .whereNotIn('s.status', ['CANCELLED', 'NO_SHOW'])
-      .andWhere('s.check_in_date', '<=', to)
-      .andWhere('s.check_out_date', '>=', from)
-      .select(
-        's.id',
-        's.room_type_id',
-        's.nights_count',
-        's.nightly_rate_xof',
-        's.total_charges_xof',
-        'rt.name as room_type_name',
-      ),
-    kx('hotel_stays as s')
-      .leftJoin('hotel_rooms as r', 'r.id', 's.room_id')
-      .leftJoin('hotel_room_types as rt', 'rt.id', 's.room_type_id')
-      .where('s.restaurant_id', rid)
-      .whereIn('s.status', ['RESERVED', 'CHECKED_IN', 'CHECKED_OUT'])
-      .andWhereRaw('s.total_charges_xof > s.total_paid_xof')
-      .select(
-        's.*',
-        'r.number as room_number',
-        'r.floor as room_floor',
-        'r.status as room_status',
-        'rt.name as room_type_name',
-      )
-      .orderBy('s.check_out_date', 'asc'),
-  ]);
+  ] = await withTransaction((trx) =>
+    Promise.all([
+      trx('hotel_rooms')
+        .where({ restaurant_id: rid, active: 1 })
+        .select('id', 'status'),
+      trx('hotel_folio_items as f')
+        .join('hotel_stays as s', 's.id', 'f.stay_id')
+        .where('f.restaurant_id', rid)
+        .whereNotIn('s.status', ['CANCELLED', 'NO_SHOW'])
+        .andWhere('f.created_at', '>=', fromTs)
+        .andWhere('f.created_at', '<=', toTs)
+        .select('f.category', 'f.total_xof', 'f.quantity', 's.room_type_id'),
+      trx('hotel_payments as p')
+        .leftJoin('hotel_stays as s', 's.id', 'p.stay_id')
+        .leftJoin('hotel_rooms as r', 'r.id', 's.room_id')
+        .where('p.restaurant_id', rid)
+        .andWhere('p.created_at', '>=', fromTs)
+        .andWhere('p.created_at', '<=', toTs)
+        .select(
+          'p.id',
+          'p.stay_id',
+          'p.amount_xof',
+          'p.method',
+          'p.reference',
+          'p.notes',
+          'p.created_at',
+          's.reference as stay_reference',
+          's.guest_name',
+          'r.number as room_number',
+        )
+        .orderBy('p.created_at', 'desc'),
+      trx('hotel_expenses')
+        .where({ restaurant_id: rid })
+        .andWhere('expense_date', '>=', from)
+        .andWhere('expense_date', '<=', to)
+        .orderBy('expense_date', 'desc')
+        .orderBy('created_at', 'desc'),
+      trx('hotel_stays as s')
+        .leftJoin('hotel_room_types as rt', 'rt.id', 's.room_type_id')
+        .where('s.restaurant_id', rid)
+        .whereNotIn('s.status', ['CANCELLED', 'NO_SHOW'])
+        .andWhere('s.check_in_date', '<=', to)
+        .andWhere('s.check_out_date', '>=', from)
+        .select(
+          's.id',
+          's.room_type_id',
+          's.nights_count',
+          's.nightly_rate_xof',
+          's.total_charges_xof',
+          'rt.name as room_type_name',
+        ),
+      trx('hotel_stays as s')
+        .leftJoin('hotel_rooms as r', 'r.id', 's.room_id')
+        .leftJoin('hotel_room_types as rt', 'rt.id', 's.room_type_id')
+        .where('s.restaurant_id', rid)
+        .whereIn('s.status', ['RESERVED', 'CHECKED_IN', 'CHECKED_OUT'])
+        .andWhereRaw('s.total_charges_xof > s.total_paid_xof')
+        .select(
+          's.*',
+          'r.number as room_number',
+          'r.floor as room_floor',
+          'r.status as room_status',
+          'rt.name as room_type_name',
+        )
+        .orderBy('s.check_out_date', 'asc'),
+    ]),
+  );
 
   const sellableRooms = (roomsRows as Array<{ status: string }>).filter(
     (r) => r.status !== 'MAINTENANCE',

@@ -26,6 +26,8 @@ export const ROOM_STATUS_BADGE: Record<HotelRoomStatus, string> = {
     'bg-rose-50/80 text-rose-800 border-rose-200/80 dark:bg-rose-950/35 dark:text-rose-300 dark:border-rose-800/60',
   CLEANING:
     'bg-amber-50/80 text-amber-800 border-amber-200/80 dark:bg-amber-950/35 dark:text-amber-300 dark:border-amber-800/60',
+  INSPECTION:
+    'bg-sky-50/80 text-sky-800 border-sky-200/80 dark:bg-sky-950/35 dark:text-sky-300 dark:border-sky-800/60',
   MAINTENANCE:
     'bg-[var(--rm-surface-muted)] text-[var(--rm-ink-muted)] border-[var(--rm-border)]',
 };
@@ -35,6 +37,7 @@ export const ROOM_CARD_BORDER: Record<HotelRoomStatus, string> = {
   OCCUPIED: 'border-[var(--rm-accent-border)]',
   DIRTY: 'border-rose-200/90 dark:border-rose-800/50',
   CLEANING: 'border-amber-200/90 dark:border-amber-800/50',
+  INSPECTION: 'border-sky-200/90 dark:border-sky-800/50',
   MAINTENANCE: 'border-[var(--rm-border)]',
 };
 

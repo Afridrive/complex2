@@ -7,18 +7,24 @@ import {
   addHotelPayment,
   cancelStay,
   checkAvailability,
+  checkAvailabilityConflict,
   checkInStay,
   checkOutStay,
+  createMultiRoomStay,
   createRoom,
+  createRoomBlock,
   createRoomType,
   createStay,
   deleteRoom,
   deleteRoomType,
   getHotelDashboard,
   getStayDetail,
+  getStayHistory,
+  listRoomBlocks,
   listRooms,
   listRoomTypes,
   listStays,
+  releaseRoomBlock,
   removeFolioItem,
   updateHousekeepingStatus,
   updateRoom,
@@ -81,7 +87,9 @@ import {
   listIcalFeeds,
   listInventoryItems,
   listInventoryMovements,
+  getRoomMaintenanceHistory,
   listMaintenanceTickets,
+  validateMaintenanceReturnToService,
   listNightAudits,
   listRateRules,
   listServiceRequests,
@@ -97,6 +105,29 @@ import {
   updateServiceRequestStatus,
 } from '../services/restaurant/hotelSuiteService.ts';
 import {
+  billComplexOrderToFolio,
+  createComplexServiceOrder,
+  createHousekeepingTask,
+  createLostAndFound,
+  deleteComplexCatalogItem,
+  getOperationsSummary,
+  inspectHousekeepingTask,
+  listAssignableHotelStaff,
+  listComplexCatalog,
+  listComplexServiceOrders,
+  listHousekeepingLogs,
+  listHousekeepingTasks,
+  listLostAndFound,
+  listOpsNotifications,
+  markAllOpsNotificationsRead,
+  markOpsNotificationRead,
+  reportHousekeepingAnomaly,
+  updateComplexServiceOrder,
+  updateHousekeepingTask,
+  updateLostAndFound,
+  upsertComplexCatalogItem,
+} from '../services/restaurant/hotelOperationsService.ts';
+import {
   createIntercompanySettlement,
   createInterEntityRequest,
   getBreakfastForecast,
@@ -106,13 +137,24 @@ import {
   updateInterEntityRequestStatus,
 } from '../services/restaurant/complexDirectionService.ts';
 import {
+  createHotelEmployee,
+  deleteHotelEmployee,
+  listHotelEmployees,
+  updateHotelEmployee,
+  upsertHotelEmployeeAccess,
+} from '../services/restaurant/hotelStaffService.ts';
+import {
+  cancelHotelStaySchema,
   checkOutHotelStaySchema,
   createHotelExpenseSchema,
   createHotelFolioItemSchema,
   createHotelPaymentSchema,
+  createHotelRoomBlockSchema,
   createHotelRoomSchema,
   createHotelRoomTypeSchema,
   createHotelStaySchema,
+  createMultiRoomStaySchema,
+  hotelAvailabilityConflictQuerySchema,
   hotelAvailabilityQuerySchema,
   hotelDashboardQuerySchema,
   hotelFinanceQuerySchema,
@@ -155,10 +197,29 @@ import {
   createIntercompanySettlementSchema,
   createInterEntityRequestSchema,
   updateInterEntityRequestSchema,
+  createHotelEmployeeSchema,
+  updateHotelEmployeeSchema,
+  upsertHotelEmployeeAccessSchema,
+  validateMaintenanceReturnSchema,
+  createHousekeepingTaskSchema,
+  updateHousekeepingTaskSchema,
+  inspectHousekeepingTaskSchema,
+  reportHousekeepingAnomalySchema,
+  createLostAndFoundSchema,
+  updateLostAndFoundSchema,
+  upsertComplexCatalogItemSchema,
+  createComplexServiceOrderSchema,
+  updateComplexServiceOrderSchema,
+  billComplexOrderToFolioSchema,
 } from '../validation/hotelSchemas.ts';
 import type {
+  HotelComplexServiceCategory,
+  HotelComplexServiceOrderStatus,
   HotelExpenseCategory,
+  HotelHousekeepingTaskStatus,
+  HotelLostItemStatus,
   HotelMaintenanceStatus,
+  HotelOpsNotificationTargetDept,
   HotelServiceRequestStatus,
   HotelStayStatus,
 } from '../../shared/hotel.ts';
@@ -207,6 +268,70 @@ hotelRouter.get(
       res.json({ rooms });
     } catch (err) {
       handleControllerError(res, err, 'Impossible de vérifier les disponibilités.');
+    }
+  },
+);
+
+// Détection de conflit temps réel sur une chambre
+hotelRouter.get(
+  '/availability/conflict',
+  requirePermission('hotel:read'),
+  validateQuery(hotelAvailabilityConflictQuerySchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const q = res.locals.validatedQuery as {
+        roomId: string;
+        checkIn: string;
+        checkOut: string;
+        excludeStayId?: string;
+      };
+      const result = await checkAvailabilityConflict(rid, q);
+      res.json(result);
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de vérifier les conflits.');
+    }
+  },
+);
+
+// Blocages de chambres (indisponibilité planifiée)
+hotelRouter.get('/room-blocks', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const roomId = typeof req.query.roomId === 'string' && req.query.roomId ? req.query.roomId : undefined;
+    const activeOnly = req.query.activeOnly === 'true' || req.query.activeOnly === '1';
+    const blocks = await listRoomBlocks(rid, { roomId, status: activeOnly ? 'ACTIVE' : undefined });
+    res.json({ blocks });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger les blocages de chambres.');
+  }
+});
+
+hotelRouter.post(
+  '/room-blocks',
+  requirePermission('hotel:write'),
+  validateBody(createHotelRoomBlockSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const block = await createRoomBlock(rid, req.auth!, req.body);
+      res.status(201).json({ block });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de bloquer la chambre.');
+    }
+  },
+);
+
+hotelRouter.post(
+  '/room-blocks/:id/release',
+  requirePermission('hotel:write'),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const block = await releaseRoomBlock(rid, req.auth!, String(req.params.id));
+      res.json({ block });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de lever le blocage.');
     }
   },
 );
@@ -360,6 +485,36 @@ hotelRouter.get('/stays/:id', requirePermission('hotel:read'), async (req, res) 
   }
 });
 
+hotelRouter.get('/stays/:id/history', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const history = await getStayHistory(rid, String(req.params.id));
+    res.json({ history });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger l’historique du séjour.');
+  }
+});
+
+hotelRouter.post(
+  '/stays/multi',
+  requirePermission('hotel:write'),
+  validateBody(createMultiRoomStaySchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const idempotencyKey =
+        req.get('Idempotency-Key') || req.body?.idempotencyKey || undefined;
+      const result = await createMultiRoomStay(rid, req.auth!, {
+        ...req.body,
+        idempotencyKey,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de créer la réservation multi-chambres.');
+    }
+  },
+);
+
 hotelRouter.post(
   '/stays',
   requirePermission('hotel:write'),
@@ -367,7 +522,12 @@ hotelRouter.post(
   async (req, res) => {
     try {
       const rid = requireRid(req);
-      const stay = await createStay(rid, req.auth!, req.body);
+      const idempotencyKey =
+        req.get('Idempotency-Key') || req.body?.idempotencyKey || undefined;
+      const stay = await createStay(rid, req.auth!, {
+        ...req.body,
+        idempotencyKey,
+      });
       res.status(201).json({ stay });
     } catch (err) {
       handleControllerError(res, err, 'Impossible de créer le séjour.');
@@ -422,10 +582,17 @@ hotelRouter.post(
 hotelRouter.post(
   '/stays/:id/cancel',
   requirePermission('hotel:write'),
+  validateBody(cancelHotelStaySchema),
   async (req, res) => {
     try {
       const rid = requireRid(req);
-      const stay = await cancelStay(rid, req.auth!, String(req.params.id), 'CANCELLED');
+      const stay = await cancelStay(
+        rid,
+        req.auth!,
+        String(req.params.id),
+        'CANCELLED',
+        req.body?.reason,
+      );
       res.json({ stay });
     } catch (err) {
       handleControllerError(res, err, 'Impossible d’annuler la réservation.');
@@ -436,10 +603,17 @@ hotelRouter.post(
 hotelRouter.post(
   '/stays/:id/no-show',
   requirePermission('hotel:write'),
+  validateBody(cancelHotelStaySchema),
   async (req, res) => {
     try {
       const rid = requireRid(req);
-      const stay = await cancelStay(rid, req.auth!, String(req.params.id), 'NO_SHOW');
+      const stay = await cancelStay(
+        rid,
+        req.auth!,
+        String(req.params.id),
+        'NO_SHOW',
+        req.body?.reason,
+      );
       res.json({ stay });
     } catch (err) {
       handleControllerError(res, err, 'Impossible de marquer le séjour en no-show.');
@@ -652,7 +826,7 @@ hotelRouter.get('/police-register.csv', requirePermission('hotel:read'), async (
     const rid = requireRid(req);
     const from = typeof req.query.from === 'string' ? req.query.from : undefined;
     const to = typeof req.query.to === 'string' ? req.query.to : undefined;
-    const csv = await exportPoliceRegisterCsv(rid, { from, to });
+    const csv = await exportPoliceRegisterCsv(rid, { from, to }, req.auth!);
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${csv.filename}"`);
     res.send(csv.content);
@@ -836,8 +1010,10 @@ hotelRouter.get(
         checkOutDate: string;
         promoCode?: string;
         companyId?: string;
+        overrideNightlyRateXof?: number;
+        manualDiscountXof?: number;
       };
-      const quote = await calculatePriceQuote(rid, q);
+      const quote = await calculatePriceQuote(rid, q, req.auth!);
       res.json({ quote });
     } catch (err) {
       handleControllerError(res, err, 'Impossible de calculer le devis.');
@@ -934,6 +1110,36 @@ hotelRouter.patch(
       res.json({ ticket });
     } catch (err) {
       handleControllerError(res, err, 'Impossible de mettre à jour le ticket de maintenance.');
+    }
+  },
+);
+
+hotelRouter.get('/maintenance/rooms/:roomId/history', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const tickets = await getRoomMaintenanceHistory(rid, String(req.params.roomId));
+    res.json({ tickets });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger l’historique maintenance.');
+  }
+});
+
+hotelRouter.post(
+  '/maintenance/:id/validate-return',
+  requirePermission('hotel:write'),
+  validateBody(validateMaintenanceReturnSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const ticket = await validateMaintenanceReturnToService(
+        rid,
+        req.auth!,
+        String(req.params.id),
+        req.body,
+      );
+      res.json({ ticket });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de valider la remise en service.');
     }
   },
 );
@@ -1533,4 +1739,402 @@ hotelRouter.post(
     }
   },
 );
+
+// =========================================================================
+// PERSONNEL HÔTELIER DÉDIÉ (STRICTEMENT ISOLÉ DU RESTAURANT)
+// =========================================================================
+
+hotelRouter.get(
+  '/staff',
+  requireAnyPermission(['staff:read', 'hotel:manage', 'finance:read']),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const department = typeof req.query.department === 'string' ? req.query.department : undefined;
+      const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const result = await listHotelEmployees(rid, { department, status, search });
+      res.json(result);
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de charger le personnel hôtelier.');
+    }
+  },
+);
+
+hotelRouter.post(
+  '/staff',
+  requirePermission('staff:manage'),
+  validateBody(createHotelEmployeeSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const employee = await createHotelEmployee(rid, req.auth!, req.body);
+      res.status(201).json({ employee });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible d’ajouter le collaborateur hôtel.');
+    }
+  },
+);
+
+hotelRouter.patch(
+  '/staff/:id',
+  requirePermission('staff:manage'),
+  validateBody(updateHotelEmployeeSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const employee = await updateHotelEmployee(rid, req.auth!, String(req.params.id), req.body);
+      res.json({ employee });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de modifier le collaborateur hôtel.');
+    }
+  },
+);
+
+hotelRouter.put(
+  '/staff/:id/access',
+  requirePermission('staff:manage'),
+  validateBody(upsertHotelEmployeeAccessSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const employee = await upsertHotelEmployeeAccess(rid, req.auth!, String(req.params.id), req.body);
+      res.json({ employee });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de mettre à jour l’accès PMS hôtel.');
+    }
+  },
+);
+
+hotelRouter.delete(
+  '/staff/:id',
+  requirePermission('staff:manage'),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      await deleteHotelEmployee(rid, req.auth!, String(req.params.id));
+      res.json({ ok: true });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de supprimer le collaborateur hôtel.');
+    }
+  },
+);
+
+// =========================================================================
+// OPÉRATIONS HÔTELIÈRES PRO (HOUSEKEEPING, OBJETS OUBLIÉS, COMPLEXE, NOTIFS)
+// =========================================================================
+
+hotelRouter.get('/operations/summary', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const date = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+      ? req.query.date
+      : undefined;
+    const summary = await getOperationsSummary(rid, req.auth!, date);
+    res.json({ summary });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger la synthèse des opérations.');
+  }
+});
+
+hotelRouter.get('/operations/assignable-staff', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const staff = await listAssignableHotelStaff(rid);
+    res.json({ staff });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger la liste du personnel.');
+  }
+});
+
+// Notifications opérations
+hotelRouter.get('/operations/notifications', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const unreadOnly = req.query.unreadOnly === 'true' || req.query.unreadOnly === '1';
+    const department =
+      typeof req.query.department === 'string' && req.query.department
+        ? (req.query.department as HotelOpsNotificationTargetDept)
+        : undefined;
+    const notifications = await listOpsNotifications(rid, req.auth!, { unreadOnly, department });
+    res.json({ notifications });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger les notifications.');
+  }
+});
+
+hotelRouter.post('/operations/notifications/read-all', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const count = await markAllOpsNotificationsRead(rid, req.auth!);
+    res.json({ ok: true, count });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de marquer les notifications comme lues.');
+  }
+});
+
+hotelRouter.post('/operations/notifications/:id/read', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    await markOpsNotificationRead(rid, req.auth!, String(req.params.id));
+    res.json({ ok: true });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de marquer la notification comme lue.');
+  }
+});
+
+// Tâches Housekeeping & planning quotidien
+hotelRouter.get('/housekeeping/tasks', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const date = typeof req.query.date === 'string' && req.query.date ? req.query.date : undefined;
+    const status =
+      typeof req.query.status === 'string' && req.query.status
+        ? (req.query.status as HotelHousekeepingTaskStatus)
+        : undefined;
+    const roomId = typeof req.query.roomId === 'string' && req.query.roomId ? req.query.roomId : undefined;
+    const assignedEmployeeId =
+      typeof req.query.assignedEmployeeId === 'string' && req.query.assignedEmployeeId
+        ? req.query.assignedEmployeeId
+        : undefined;
+    const mineOnly = req.query.mineOnly === 'true' || req.query.mineOnly === '1';
+    const tasks = await listHousekeepingTasks(rid, req.auth!, {
+      date,
+      status,
+      roomId,
+      assignedEmployeeId,
+      mineOnly,
+    });
+    res.json({ tasks });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger les tâches ménage.');
+  }
+});
+
+hotelRouter.post(
+  '/housekeeping/tasks',
+  requirePermission('hotel:write'),
+  validateBody(createHousekeepingTaskSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const task = await createHousekeepingTask(rid, req.auth!, req.body);
+      res.status(201).json({ task });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de créer la tâche de ménage.');
+    }
+  },
+);
+
+hotelRouter.patch(
+  '/housekeeping/tasks/:id',
+  requirePermission('hotel:write'),
+  validateBody(updateHousekeepingTaskSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const task = await updateHousekeepingTask(rid, req.auth!, String(req.params.id), req.body);
+      res.json({ task });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de mettre à jour la tâche de ménage.');
+    }
+  },
+);
+
+hotelRouter.post(
+  '/housekeeping/tasks/:id/inspect',
+  requirePermission('hotel:write'),
+  validateBody(inspectHousekeepingTaskSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const task = await inspectHousekeepingTask(rid, req.auth!, String(req.params.id), req.body);
+      res.json({ task });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible d’enregistrer le contrôle qualité.');
+    }
+  },
+);
+
+hotelRouter.post(
+  '/housekeeping/tasks/:id/anomaly',
+  requirePermission('hotel:write'),
+  validateBody(reportHousekeepingAnomalySchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const result = await reportHousekeepingAnomaly(rid, req.auth!, String(req.params.id), req.body);
+      res.status(201).json(result);
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de signaler l’anomalie.');
+    }
+  },
+);
+
+hotelRouter.get('/housekeeping/logs', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const roomId = typeof req.query.roomId === 'string' && req.query.roomId ? req.query.roomId : undefined;
+    const logs = await listHousekeepingLogs(rid, { roomId });
+    res.json({ logs });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger l’historique de nettoyage.');
+  }
+});
+
+// Objets oubliés (Lost & Found)
+hotelRouter.get('/housekeeping/lost-and-found', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const status =
+      typeof req.query.status === 'string' && req.query.status
+        ? (req.query.status as HotelLostItemStatus)
+        : undefined;
+    const items = await listLostAndFound(rid, status);
+    res.json({ items });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger les objets oubliés.');
+  }
+});
+
+hotelRouter.post(
+  '/housekeeping/lost-and-found',
+  requirePermission('hotel:write'),
+  validateBody(createLostAndFoundSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const item = await createLostAndFound(rid, req.auth!, req.body);
+      res.status(201).json({ item });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible d’enregistrer l’objet oublié.');
+    }
+  },
+);
+
+hotelRouter.patch(
+  '/housekeeping/lost-and-found/:id',
+  requirePermission('hotel:write'),
+  validateBody(updateLostAndFoundSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const item = await updateLostAndFound(rid, req.auth!, String(req.params.id), req.body);
+      res.json({ item });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de mettre à jour l’objet oublié.');
+    }
+  },
+);
+
+// Opérations du complexe (Room Service, Blanchisserie, Spa, Piscine, Activités, Événementiel)
+hotelRouter.get('/complex-services/catalog', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const category =
+      typeof req.query.category === 'string' && req.query.category
+        ? (req.query.category as HotelComplexServiceCategory)
+        : undefined;
+    const items = await listComplexCatalog(rid, category);
+    res.json({ items });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger le catalogue des prestations.');
+  }
+});
+
+hotelRouter.post(
+  '/complex-services/catalog',
+  requirePermission('hotel:manage'),
+  validateBody(upsertComplexCatalogItemSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const item = await upsertComplexCatalogItem(rid, req.auth!, req.body);
+      res.status(201).json({ item });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible d’enregistrer la prestation au catalogue.');
+    }
+  },
+);
+
+hotelRouter.delete('/complex-services/catalog/:id', requirePermission('hotel:manage'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    await deleteComplexCatalogItem(rid, String(req.params.id));
+    res.json({ ok: true });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de supprimer la prestation.');
+  }
+});
+
+hotelRouter.get('/complex-services/orders', requirePermission('hotel:read'), async (req, res) => {
+  try {
+    const rid = requireRid(req);
+    const category =
+      typeof req.query.category === 'string' && req.query.category
+        ? (req.query.category as HotelComplexServiceCategory)
+        : undefined;
+    const status =
+      typeof req.query.status === 'string' && req.query.status
+        ? (req.query.status as HotelComplexServiceOrderStatus)
+        : undefined;
+    const stayId = typeof req.query.stayId === 'string' && req.query.stayId ? req.query.stayId : undefined;
+    const orders = await listComplexServiceOrders(rid, { category, status, stayId });
+    res.json({ orders });
+  } catch (err) {
+    handleControllerError(res, err, 'Impossible de charger les prestations commandées.');
+  }
+});
+
+hotelRouter.post(
+  '/complex-services/orders',
+  requirePermission('hotel:write'),
+  validateBody(createComplexServiceOrderSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const order = await createComplexServiceOrder(rid, req.auth!, req.body);
+      res.status(201).json({ order });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de créer la prestation.');
+    }
+  },
+);
+
+hotelRouter.patch(
+  '/complex-services/orders/:id',
+  requirePermission('hotel:write'),
+  validateBody(updateComplexServiceOrderSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const order = await updateComplexServiceOrder(rid, req.auth!, String(req.params.id), req.body);
+      res.json({ order });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de mettre à jour la prestation.');
+    }
+  },
+);
+
+hotelRouter.post(
+  '/complex-services/orders/:id/bill-folio',
+  requirePermission('hotel:write'),
+  validateBody(billComplexOrderToFolioSchema),
+  async (req, res) => {
+    try {
+      const rid = requireRid(req);
+      const order = await billComplexOrderToFolio(
+        rid,
+        req.auth!,
+        String(req.params.id),
+        req.body?.stayId,
+      );
+      res.json({ order });
+    } catch (err) {
+      handleControllerError(res, err, 'Impossible de facturer cette prestation sur le folio.');
+    }
+  },
+);
+
+
 

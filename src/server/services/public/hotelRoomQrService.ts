@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import QRCode from 'qrcode';
-import { getKnex } from '../../db.ts';
 import { withTransaction } from '../../knex.ts';
 import { recordAudit } from '../../auth.ts';
 import { publicRepository } from '../../repositories/publicRepository.ts';
@@ -27,50 +26,50 @@ function newId(prefix: string): string {
 }
 
 async function resolveActiveRoomBySlugAndNumber(slug: string, roomNumber: string) {
-  const kx = getKnex();
   const cleanSlug = String(slug || '').trim();
   const cleanRoomNumber = String(roomNumber || '').trim();
   if (!cleanSlug || !cleanRoomNumber) {
     throw new AppError(404, 'Chambre introuvable.');
   }
 
-  const rest = (await kx('restaurants')
-    .where({ slug: cleanSlug })
-    .whereNot({ status: 'DELETED' })
-    .whereNull('deleted_at')
-    .first()) as Record<string, unknown> | undefined;
-  if (!rest) {
-    throw new AppError(404, 'Établissement introuvable.');
-  }
-  assertRestaurantOpen(rest);
+  return withTransaction(async (trx) => {
+    const rest = (await trx('restaurants')
+      .where({ slug: cleanSlug })
+      .whereNot({ status: 'DELETED' })
+      .whereNull('deleted_at')
+      .first()) as Record<string, unknown> | undefined;
+    if (!rest) {
+      throw new AppError(404, 'Établissement introuvable.');
+    }
+    assertRestaurantOpen(rest);
 
-  const rid = String(rest.id);
-  const room = (await kx('hotel_rooms as r')
-    .leftJoin('hotel_room_types as rt', 'rt.id', 'r.room_type_id')
-    .where({ 'r.restaurant_id': rid, 'r.number': cleanRoomNumber })
-    .andWhere('r.active', '!=', 0)
-    .select(
-      'r.id',
-      'r.number',
-      'r.floor',
-      'r.status',
-      'rt.name as room_type_name',
-      'rt.description as room_type_description',
-    )
-    .first()) as Record<string, unknown> | undefined;
+    const rid = String(rest.id);
+    const room = (await trx('hotel_rooms as r')
+      .leftJoin('hotel_room_types as rt', 'rt.id', 'r.room_type_id')
+      .where({ 'r.restaurant_id': rid, 'r.number': cleanRoomNumber })
+      .andWhere('r.active', '!=', 0)
+      .select(
+        'r.id',
+        'r.number',
+        'r.floor',
+        'r.status',
+        'rt.name as room_type_name',
+        'rt.description as room_type_description',
+      )
+      .first()) as Record<string, unknown> | undefined;
 
-  if (!room) {
-    throw new AppError(404, 'Chambre introuvable ou inactive.');
-  }
+    if (!room) {
+      throw new AppError(404, 'Chambre introuvable ou inactive.');
+    }
 
-  return { rest, rid, room };
+    return { rest, rid, room };
+  });
 }
 
 async function findLinkedRoomTableAndQr(
   rid: string,
   roomNumber: string,
 ): Promise<{ tableId: string | null; qrToken: string | null }> {
-  const kx = getKnex();
   const normalized = roomNumber.trim().toLowerCase();
   const candidateLabels = new Set([
     normalized,
@@ -81,13 +80,15 @@ async function findLinkedRoomTableAndQr(
     `rm ${normalized}`,
   ]);
 
-  const tables = (await kx('dining_tables as t')
-    .leftJoin('qr_codes as q', function joinActiveQr() {
-      this.on('q.table_id', '=', 't.id').andOnVal('q.status', '=', 'ACTIVE');
-    })
-    .where('t.restaurant_id', rid)
-    .select('t.id', 't.label', 'q.token')
-    .orderBy('q.version', 'desc')) as Array<{
+  const tables = (await withTransaction((trx) =>
+    trx('dining_tables as t')
+      .leftJoin('qr_codes as q', function joinActiveQr() {
+        this.on('q.table_id', '=', 't.id').andOnVal('q.status', '=', 'ACTIVE');
+      })
+      .where('t.restaurant_id', rid)
+      .select('t.id', 't.label', 'q.token')
+      .orderBy('q.version', 'desc'),
+  )) as Array<{
     id: string;
     label: string;
     token?: string | null;
@@ -125,15 +126,16 @@ export async function generateHotelRoomQrSvg(
 
 export async function getPublicHotelRoomContext(slug: string, roomNumber: string) {
   const { rest, rid, room } = await resolveActiveRoomBySlugAndNumber(slug, roomNumber);
-  const kx = getKnex();
   const settings = await getHotelSettings(rid);
 
-  const planRow = (await kx('subscriptions as s')
-    .join('plans as p', 'p.id', 's.plan_id')
-    .select('p.code', 'p.feature_flags_json')
-    .where('s.restaurant_id', rid)
-    .orderBy('s.created_at', 'desc')
-    .first()) as { code?: string; feature_flags_json?: string } | undefined;
+  const planRow = (await withTransaction((trx) =>
+    trx('subscriptions as s')
+      .join('plans as p', 'p.id', 's.plan_id')
+      .select('p.code', 'p.feature_flags_json')
+      .where('s.restaurant_id', rid)
+      .orderBy('s.created_at', 'desc')
+      .first(),
+  )) as { code?: string; feature_flags_json?: string } | undefined;
 
   const flags = normalizePlanFeatureFlags(
     planRow?.feature_flags_json,

@@ -3,6 +3,7 @@ import type { Knex } from 'knex';
 import { generateId, getKnex } from '../db.ts';
 import { runWithBypassRls, withTransaction } from '../knex.ts';
 import { recordAudit } from '../auth.ts';
+import { disconnectWebSocketsForRestaurant } from '../ws.ts';
 import { logStructured } from '../logger.ts';
 import { processPendingEmailQueue } from './emailQueueService.ts';
 import { retryFailedWhatsappMessages } from './whatsappService.ts';
@@ -276,7 +277,7 @@ export async function expireOverdueSubscriptionsAndTokens(
   }
 
   if (toPastDue.length > 0 || toSuspend.length > 0) {
-    await withTransaction(async (trx) => {
+    const suspendedIds = await withTransaction(async (trx) => {
       for (const item of toPastDue) {
         const updated = await trx('subscriptions')
           .where({ id: item.id, restaurant_id: item.restaurantId })
@@ -300,6 +301,7 @@ export async function expireOverdueSubscriptionsAndTokens(
         }
       }
 
+      const suspendedRestaurantIds: string[] = [];
       for (const item of toSuspend) {
         const updated = await trx('subscriptions')
           .where({ id: item.id, restaurant_id: item.restaurantId })
@@ -310,6 +312,7 @@ export async function expireOverdueSubscriptionsAndTokens(
           });
         if (Number(updated) > 0) {
           suspendedCount += Number(updated);
+          suspendedRestaurantIds.push(item.restaurantId);
           await trx('restaurants')
             .where('id', item.restaurantId)
             .whereNot('status', 'DELETED')
@@ -319,19 +322,11 @@ export async function expireOverdueSubscriptionsAndTokens(
             .whereNot('status', 'DELETED')
             .update({ status: 'SUSPENDED' });
 
-          const userRows = (await trx('restaurant_members')
-            .select('user_id')
-            .where('restaurant_id', item.restaurantId)) as Array<{ user_id: string }>;
-          const userIds = userRows.map((u) => u.user_id).filter(Boolean);
-          if (userIds.length > 0) {
-            await trx('users')
-              .whereIn('id', userIds)
-              .increment('token_version', 1);
-            await trx('sessions')
-              .whereIn('user_id', userIds)
-              .whereNull('revoked_at')
-              .update({ revoked_at: nowIso });
-          }
+          // Revoke ONLY sessions bound to the suspended restaurant — never bump global token_version
+          await trx('sessions')
+            .where({ restaurant_id: item.restaurantId })
+            .whereNull('revoked_at')
+            .update({ revoked_at: nowIso });
 
           await recordAudit(trx, {
             actorUserId: null,
@@ -345,7 +340,15 @@ export async function expireOverdueSubscriptionsAndTokens(
           });
         }
       }
+      return suspendedRestaurantIds;
     }, conn);
+
+    for (const suspendedRid of suspendedIds || []) {
+      disconnectWebSocketsForRestaurant(
+        suspendedRid,
+        'Établissement suspendu suite à l’expiration de l’abonnement.',
+      );
+    }
   }
 
   const { prunedAuthTokens, prunedQrSessions, prunedRateLimitBuckets } =

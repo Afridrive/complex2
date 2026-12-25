@@ -32,7 +32,16 @@ import {
 interface ClientMeta {
   ws: WebSocket;
   room: string;
+  restaurantId: string | null;
+  sessionId: string | null;
+  userId: string | null;
   isAlive: boolean;
+}
+
+interface WsAuthMetadata {
+  restaurantId: string | null;
+  sessionId: string | null;
+  userId: string | null;
 }
 
 export interface ClusterEnvelope {
@@ -135,9 +144,9 @@ export function handleIncomingClusterEnvelope(envelope: ClusterEnvelope): void {
 async function authorizeWebSocketRoom(
   room: string,
   token: string | null,
-): Promise<boolean> {
+): Promise<WsAuthMetadata | null> {
   if (!token) {
-    return false;
+    return null;
   }
 
   if (/^order:[a-zA-Z0-9_-]+$/.test(room)) {
@@ -145,7 +154,7 @@ async function authorizeWebSocketRoom(
     const tracked = verifyOrderTrackingToken(token);
     if (tracked) {
       if (tracked.orderId !== targetOrderId) {
-        return false;
+        return null;
       }
       const orderRow = (await withTenantTransaction(tracked.restaurantId, (trx) =>
         trx('orders')
@@ -153,20 +162,26 @@ async function authorizeWebSocketRoom(
           .where({ id: targetOrderId, restaurant_id: tracked.restaurantId })
           .first(),
       )) as { id: string } | undefined;
-      return Boolean(orderRow);
+      return orderRow
+        ? { restaurantId: tracked.restaurantId, sessionId: null, userId: null }
+        : null;
     }
 
     const auth = await runWithBypassRls(() =>
       withTransaction((trx) => resolveAuthContext(trx, token)),
     );
     if (!auth) {
-      return false;
+      return null;
     }
     if (auth.role === 'SUPER_ADMIN') {
-      return true;
+      return {
+        restaurantId: auth.restaurantId || null,
+        sessionId: auth.sessionId || null,
+        userId: auth.userId || null,
+      };
     }
     if (!auth.restaurantId) {
-      return false;
+      return null;
     }
     const orderRow = (await withTenantTransaction(auth.restaurantId, (trx) =>
       trx('orders')
@@ -174,26 +189,100 @@ async function authorizeWebSocketRoom(
         .where({ id: targetOrderId, restaurant_id: auth.restaurantId })
         .first(),
     )) as { id: string } | undefined;
-    return Boolean(orderRow);
+    return orderRow
+      ? {
+          restaurantId: auth.restaurantId,
+          sessionId: auth.sessionId || null,
+          userId: auth.userId || null,
+        }
+      : null;
   }
 
   const auth = await runWithBypassRls(() =>
     withTransaction((trx) => resolveAuthContext(trx, token)),
   );
   if (!auth) {
-    return false;
+    return null;
   }
   if (room === 'superadmin') {
-    return auth.role === 'SUPER_ADMIN';
+    return auth.role === 'SUPER_ADMIN'
+      ? {
+          restaurantId: null,
+          sessionId: auth.sessionId || null,
+          userId: auth.userId || null,
+        }
+      : null;
   }
   if (room.startsWith('restaurant:')) {
     const targetRid = room.slice('restaurant:'.length);
-    return (
+    if (
       Boolean(targetRid) &&
       (auth.role === 'SUPER_ADMIN' || auth.restaurantId === targetRid)
-    );
+    ) {
+      return {
+        restaurantId: targetRid,
+        sessionId: auth.sessionId || null,
+        userId: auth.userId || null,
+      };
+    }
+    return null;
   }
-  return false;
+  return null;
+}
+
+function disconnectMatchingClients(
+  predicate: (client: ClientMeta) => boolean,
+  reason: string,
+): number {
+  let closed = 0;
+  for (const client of Array.from(clients)) {
+    if (!predicate(client)) continue;
+    clients.delete(client);
+    try {
+      if (
+        client.ws.readyState === WebSocket.OPEN ||
+        client.ws.readyState === WebSocket.CONNECTING
+      ) {
+        client.ws.close(1008, reason);
+      } else {
+        client.ws.terminate();
+      }
+      closed += 1;
+    } catch {
+      // Ignore already-closed sockets
+    }
+  }
+  return closed;
+}
+
+export function disconnectWebSocketsForRestaurant(
+  restaurantId: string,
+  reason = 'Établissement suspendu ou déconnecté.',
+): number {
+  const rid = String(restaurantId || '').trim();
+  if (!rid) return 0;
+  return disconnectMatchingClients(
+    (c) => c.restaurantId === rid || c.room === `restaurant:${rid}`,
+    reason,
+  );
+}
+
+export function disconnectWebSocketsForSession(
+  sessionId: string,
+  reason = 'Session révoquée.',
+): number {
+  const sid = String(sessionId || '').trim();
+  if (!sid) return 0;
+  return disconnectMatchingClients((c) => c.sessionId === sid, reason);
+}
+
+export function disconnectWebSocketsForUser(
+  userId: string,
+  reason = 'Compte déconnecté.',
+): number {
+  const uid = String(userId || '').trim();
+  if (!uid) return 0;
+  return disconnectMatchingClients((c) => c.userId === uid, reason);
 }
 
 export async function initPostgresClusterPubSub(
@@ -468,11 +557,22 @@ export function setupWebSocketServer(server: HttpServer): WebSocketServer {
     });
   });
 
-  const registerAuthorizedClient = (ws: WebSocket, room: string) => {
+  const registerAuthorizedClient = (
+    ws: WebSocket,
+    room: string,
+    metaAuth: WsAuthMetadata,
+  ) => {
     if (ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    const meta: ClientMeta = { ws, room, isAlive: true };
+    const meta: ClientMeta = {
+      ws,
+      room,
+      restaurantId: metaAuth.restaurantId,
+      sessionId: metaAuth.sessionId,
+      userId: metaAuth.userId,
+      isAlive: true,
+    };
     clients.add(meta);
 
     ws.on('pong', () => {
@@ -520,7 +620,7 @@ export function setupWebSocketServer(server: HttpServer): WebSocketServer {
           }
           return;
         }
-        registerAuthorizedClient(ws, room);
+        registerAuthorizedClient(ws, room, authorized);
         return;
       }
 
@@ -574,7 +674,7 @@ export function setupWebSocketServer(server: HttpServer): WebSocketServer {
             }
             return;
           }
-          registerAuthorizedClient(ws, room);
+          registerAuthorizedClient(ws, room, authorized);
         } catch (err) {
           logStructured('error', 'ws.connection_auth_error', {
             error: err instanceof Error ? err.message : String(err),

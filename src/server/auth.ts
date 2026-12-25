@@ -551,6 +551,15 @@ export function bindTenantRlsScope(
       .json({ error: 'Contexte établissement requis pour l’isolation multi-tenant.' });
     return;
   }
+  if (
+    req.auth?.restaurantStatus === 'SUSPENDED' ||
+    req.auth?.restaurantStatus === 'DELETED'
+  ) {
+    res
+      .status(403)
+      .json({ error: 'Établissement suspendu ou supprimé.' });
+    return;
+  }
   runWithTenantContext(rid, () => next());
 }
 

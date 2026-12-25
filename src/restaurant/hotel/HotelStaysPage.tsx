@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
+  AlertTriangle,
   Ban,
   CheckCircle2,
+  Clock,
   CreditCard,
   Download,
+  Edit3,
   FileText,
+  History,
+  Lock,
   LogIn,
   LogOut,
   Mail,
@@ -17,6 +22,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -42,12 +48,15 @@ import {
   HOTEL_PAYMENT_METHOD_LABELS,
   HOTEL_STAY_STATUS_LABELS,
   type HotelBoardPlan,
+  type HotelCompany,
   type HotelFolioCategory,
   type HotelFolioItem,
   type HotelIdType,
   type HotelPaymentMethod,
+  type HotelPriceQuote,
   type HotelRoom,
   type HotelStay,
+  type HotelStayHistoryEntry,
   type HotelStayStatus,
 } from '../../shared/hotel';
 import {
@@ -61,6 +70,7 @@ export function HotelStaysPage() {
   const { can } = useAuth();
   const { notify } = useToast();
   const canWrite = can('hotel:write');
+  const canManage = can('hotel:manage');
   const [searchParams, setSearchParams] = useSearchParams();
 
   const initialStatus = (searchParams.get('status') as HotelStayStatus | null) || 'ALL';
@@ -70,12 +80,23 @@ export function HotelStaysPage() {
   const [search, setSearch] = useState('');
   const [stays, setStays] = useState<HotelStay[]>([]);
   const [rooms, setRooms] = useState<HotelRoom[]>([]);
+  const [companies, setCompanies] = useState<HotelCompany[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Create stay modal
   const [createOpen, setCreateOpen] = useState(false);
+  const [bookingMode, setBookingMode] = useState<'SINGLE' | 'MULTI'>('SINGLE');
+  const [selectedRoomIds, setSelectedRoomIds] = useState<string[]>([]);
+  const [idempotencyKey, setIdempotencyKey] = useState('');
   const [availableRooms, setAvailableRooms] = useState<HotelRoom[]>([]);
   const [checkingAvail, setCheckingAvail] = useState(false);
+  const [conflictInfo, setConflictInfo] = useState<{
+    conflict: boolean;
+    message?: string;
+  } | null>(null);
+  const [liveQuote, setLiveQuote] = useState<HotelPriceQuote | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteError, setQuoteError] = useState<string | null>(null);
   const [stayForm, setStayForm] = useState({
     roomId: '',
     guestName: '',
@@ -88,6 +109,11 @@ export function HotelStaysPage() {
     checkInDate: todayIsoDate(),
     checkOutDate: addDaysIsoDate(todayIsoDate(), 1),
     nightlyRateXof: 0,
+    overrideNightlyRateXof: '' as string,
+    manualDiscountXof: 0,
+    manualDiscountReason: '',
+    promoCode: '',
+    companyId: '',
     source: 'DIRECT',
     boardPlan: 'RO' as HotelBoardPlan,
     notes: '',
@@ -99,6 +125,27 @@ export function HotelStaysPage() {
   const [nightAuditOpen, setNightAuditOpen] = useState(false);
   const [messageStay, setMessageStay] = useState<HotelStay | null>(null);
   const [viewingSignatureItem, setViewingSignatureItem] = useState<HotelFolioItem | null>(null);
+
+  // Edit stay, cancel reason & history modals
+  const [editStayOpen, setEditStayOpen] = useState(false);
+  const [editStayForm, setEditStayForm] = useState({
+    roomId: '',
+    checkInDate: '',
+    checkOutDate: '',
+    promoCode: '',
+    companyId: '',
+    notes: '',
+  });
+  const [cancelModal, setCancelModal] = useState<{
+    action: 'cancel' | 'no-show';
+    stayId: string;
+    reference: string;
+  } | null>(null);
+  const [cancelReason, setCancelReason] = useState('');
+  const [historyModal, setHistoryModal] = useState<{
+    reference: string;
+    entries: HotelStayHistoryEntry[];
+  } | null>(null);
 
   // Folio / detail modal
   const [selectedStay, setSelectedStay] = useState<HotelStay | null>(null);
@@ -130,14 +177,18 @@ export function HotelStaysPage() {
       const qs = new URLSearchParams();
       if (statusFilter !== 'ALL') qs.set('status', statusFilter);
       if (search.trim()) qs.set('search', search.trim());
-      const [staysRes, roomsRes] = await Promise.all([
+      const [staysRes, roomsRes, companiesRes] = await Promise.all([
         apiFetch<{ stays: HotelStay[] }>(
           `/api/restaurant/hotel/stays${qs.toString() ? `?${qs.toString()}` : ''}`,
         ),
         apiFetch<{ rooms: HotelRoom[] }>('/api/restaurant/hotel/rooms'),
+        apiFetch<{ companies: HotelCompany[] }>('/api/restaurant/hotel/companies').catch(() => ({
+          companies: [] as HotelCompany[],
+        })),
       ]);
       setStays(staysRes.stays);
       setRooms(roomsRes.rooms.filter((r) => r.active));
+      setCompanies((companiesRes.companies || []).filter((c) => c.active));
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Erreur de chargement.', 'error');
     } finally {
@@ -182,6 +233,9 @@ export function HotelStaysPage() {
         roomId: roomIdParam || prev.roomId,
         nightlyRateXof: targetRoom?.baseRateXof ?? prev.nightlyRateXof,
       }));
+      setIdempotencyKey(`stay_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+      setBookingMode('SINGLE');
+      setSelectedRoomIds(roomIdParam ? [roomIdParam] : []);
       setCreateOpen(true);
       const next = new URLSearchParams(searchParams);
       next.delete('new');
@@ -226,46 +280,209 @@ export function HotelStaysPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [createOpen, stayForm.checkInDate, stayForm.checkOutDate]);
 
+  // Real-time conflict check on selected room
+  useEffect(() => {
+    if (!createOpen || bookingMode !== 'SINGLE' || !stayForm.roomId) {
+      setConflictInfo(null);
+      return;
+    }
+    if (!stayForm.checkInDate || !stayForm.checkOutDate || stayForm.checkOutDate <= stayForm.checkInDate) {
+      setConflictInfo(null);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<{ available: boolean; conflictMessage?: string | null }>(
+      `/api/restaurant/hotel/availability/conflict?roomId=${encodeURIComponent(stayForm.roomId)}&checkIn=${encodeURIComponent(stayForm.checkInDate)}&checkOut=${encodeURIComponent(stayForm.checkOutDate)}`,
+    )
+      .then((res) => {
+        if (cancelled) return;
+        setConflictInfo({
+          conflict: res.available === false,
+          message: res.conflictMessage || undefined,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) setConflictInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [createOpen, bookingMode, stayForm.roomId, stayForm.checkInDate, stayForm.checkOutDate]);
+
+  // Debounced live certified price quote
+  useEffect(() => {
+    if (!createOpen || !stayForm.checkInDate || !stayForm.checkOutDate || stayForm.checkOutDate <= stayForm.checkInDate) {
+      setLiveQuote(null);
+      setQuoteError(null);
+      return;
+    }
+    const targetRoomId = bookingMode === 'MULTI' ? selectedRoomIds[0] : stayForm.roomId;
+    const roomObj = rooms.find((r) => r.id === targetRoomId) || availableRooms.find((r) => r.id === targetRoomId);
+    if (!roomObj?.roomTypeId) {
+      setLiveQuote(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const qs = new URLSearchParams({
+        roomTypeId: roomObj.roomTypeId,
+        checkInDate: stayForm.checkInDate,
+        checkOutDate: stayForm.checkOutDate,
+      });
+      if (stayForm.promoCode.trim()) qs.set('promoCode', stayForm.promoCode.trim());
+      if (stayForm.companyId) qs.set('companyId', stayForm.companyId);
+      if (canManage && stayForm.overrideNightlyRateXof !== '') {
+        qs.set('overrideNightlyRateXof', String(Math.max(0, Math.round(Number(stayForm.overrideNightlyRateXof)))));
+      }
+      if (canManage && Number(stayForm.manualDiscountXof) > 0) {
+        qs.set('manualDiscountXof', String(Math.round(Number(stayForm.manualDiscountXof))));
+      }
+      setQuoteLoading(true);
+      setQuoteError(null);
+      apiFetch<{ quote: HotelPriceQuote }>(`/api/restaurant/hotel/price-quote?${qs.toString()}`)
+        .then((res) => {
+          setLiveQuote(res.quote);
+        })
+        .catch((err) => {
+          setLiveQuote(null);
+          setQuoteError(err instanceof Error ? err.message : 'Erreur calcul devis.');
+        })
+        .finally(() => setQuoteLoading(false));
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [
+    createOpen,
+    bookingMode,
+    selectedRoomIds,
+    stayForm.roomId,
+    stayForm.checkInDate,
+    stayForm.checkOutDate,
+    stayForm.promoCode,
+    stayForm.companyId,
+    stayForm.overrideNightlyRateXof,
+    stayForm.manualDiscountXof,
+    canManage,
+    rooms,
+    availableRooms,
+  ]);
+
   const previewNights = useMemo(
     () => computeHotelNights(stayForm.checkInDate, stayForm.checkOutDate),
     [stayForm.checkInDate, stayForm.checkOutDate],
   );
-  const previewTotal = previewNights * Number(stayForm.nightlyRateXof || 0);
+  const previewTotal = liveQuote
+    ? liveQuote.grandTotalXof ?? liveQuote.totalXof + liveQuote.cityTaxTotalXof
+    : previewNights * Number(stayForm.nightlyRateXof || 0);
+
+  const openCreateModal = () => {
+    setIdempotencyKey(`stay_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+    setBookingMode('SINGLE');
+    setSelectedRoomIds([]);
+    setConflictInfo(null);
+    setLiveQuote(null);
+    setQuoteError(null);
+    setCreateOpen(true);
+  };
 
   const handleCreateStay = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     try {
       setBusy(true);
-      const res = await apiFetch<{ stay: HotelStay }>('/api/restaurant/hotel/stays', {
-        method: 'POST',
-        body: JSON.stringify({
-          ...stayForm,
-          adults: Number(stayForm.adults),
-          children: Number(stayForm.children),
-          nightlyRateXof: Number(stayForm.nightlyRateXof),
-          depositAmountXof: Number(stayForm.depositAmountXof || 0),
-        }),
-      });
-      notify(
-        stayForm.checkInNow
-          ? 'Séjour enregistré et check-in effectué.'
-          : 'Réservation créée avec succès.',
-        'success',
-      );
-      setCreateOpen(false);
-      setStayForm((prev) => ({
-        ...prev,
-        guestName: '',
-        guestPhone: '',
-        guestEmail: '',
-        guestIdNumber: '',
-        notes: '',
-        depositAmountXof: 0,
-        checkInNow: false,
-      }));
-      await loadData();
-      setSelectedStay(res.stay);
-      setPaymentForm((prev) => ({ ...prev, amountXof: res.stay.balanceDueXof }));
+      const overrideVal =
+        canManage && stayForm.overrideNightlyRateXof !== ''
+          ? Math.max(0, Math.round(Number(stayForm.overrideNightlyRateXof)))
+          : null;
+      const manualDiscVal =
+        canManage && Number(stayForm.manualDiscountXof) > 0
+          ? Math.round(Number(stayForm.manualDiscountXof))
+          : 0;
+
+      const commonPayload = {
+        guestName: stayForm.guestName,
+        guestPhone: stayForm.guestPhone,
+        guestEmail: stayForm.guestEmail,
+        guestIdType: stayForm.guestIdType,
+        guestIdNumber: stayForm.guestIdNumber,
+        adults: Number(stayForm.adults),
+        children: Number(stayForm.children),
+        checkInDate: stayForm.checkInDate,
+        checkOutDate: stayForm.checkOutDate,
+        overrideNightlyRateXof: overrideVal,
+        manualDiscountXof: manualDiscVal,
+        manualDiscountReason: stayForm.manualDiscountReason,
+        promoCode: stayForm.promoCode.trim(),
+        companyId: stayForm.companyId || null,
+        source: stayForm.source,
+        boardPlan: stayForm.boardPlan,
+        notes: stayForm.notes,
+        idempotencyKey,
+      };
+
+      if (bookingMode === 'MULTI') {
+        if (selectedRoomIds.length < 2) {
+          notify('Sélectionnez au moins 2 chambres pour une réservation groupe.', 'error');
+          return;
+        }
+        const res = await apiFetch<{ groupReference: string; stays: HotelStay[] }>(
+          '/api/restaurant/hotel/stays/multi',
+          {
+            method: 'POST',
+            headers: { 'Idempotency-Key': idempotencyKey },
+            body: JSON.stringify({
+              ...commonPayload,
+              roomIds: selectedRoomIds,
+            }),
+          },
+        );
+        notify(
+          `Groupe ${res.groupReference} créé (${res.stays.length} chambres réservées).`,
+          'success',
+        );
+        setCreateOpen(false);
+        setSelectedRoomIds([]);
+        await loadData();
+        if (res.stays[0]) {
+          setSelectedStay(res.stays[0]);
+          setPaymentForm((prev) => ({ ...prev, amountXof: res.stays[0].balanceDueXof }));
+        }
+      } else {
+        const res = await apiFetch<{ stay: HotelStay }>('/api/restaurant/hotel/stays', {
+          method: 'POST',
+          headers: { 'Idempotency-Key': idempotencyKey },
+          body: JSON.stringify({
+            ...commonPayload,
+            roomId: stayForm.roomId,
+            checkInNow: stayForm.checkInNow,
+            depositAmountXof: Number(stayForm.depositAmountXof || 0),
+            depositMethod: stayForm.depositMethod,
+          }),
+        });
+        notify(
+          stayForm.checkInNow
+            ? 'Séjour enregistré et check-in effectué.'
+            : 'Réservation créée avec succès.',
+          'success',
+        );
+        setCreateOpen(false);
+        setStayForm((prev) => ({
+          ...prev,
+          guestName: '',
+          guestPhone: '',
+          guestEmail: '',
+          guestIdNumber: '',
+          promoCode: '',
+          companyId: '',
+          overrideNightlyRateXof: '',
+          manualDiscountXof: 0,
+          manualDiscountReason: '',
+          notes: '',
+          depositAmountXof: 0,
+          checkInNow: false,
+        }));
+        await loadData();
+        setSelectedStay(res.stay);
+        setPaymentForm((prev) => ({ ...prev, amountXof: res.stay.balanceDueXof }));
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Création impossible.', 'error');
     } finally {
@@ -276,12 +493,19 @@ export function HotelStaysPage() {
   const handleStayAction = async (
     stayId: string,
     action: 'check-in' | 'cancel' | 'no-show',
+    reason?: string,
   ) => {
     try {
       setBusy(true);
       const res = await apiFetch<{ stay: HotelStay }>(
         `/api/restaurant/hotel/stays/${stayId}/${action}`,
-        { method: 'POST' },
+        {
+          method: 'POST',
+          body:
+            action === 'cancel' || action === 'no-show'
+              ? JSON.stringify({ reason: reason || '' })
+              : undefined,
+        },
       );
       notify(
         action === 'check-in'
@@ -291,12 +515,69 @@ export function HotelStaysPage() {
             : 'Séjour marqué en no-show.',
         'success',
       );
+      setCancelModal(null);
+      setCancelReason('');
       setSelectedStay(res.stay);
       await loadData();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Action impossible.', 'error');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleOpenEditStay = () => {
+    if (!selectedStay) return;
+    setEditStayForm({
+      roomId: selectedStay.roomId,
+      checkInDate: selectedStay.checkInDate,
+      checkOutDate: selectedStay.checkOutDate,
+      promoCode: selectedStay.promoCode || '',
+      companyId: selectedStay.companyId || '',
+      notes: selectedStay.notes || '',
+    });
+    setEditStayOpen(true);
+  };
+
+  const handleUpdateStay = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStay) return;
+    try {
+      setBusy(true);
+      const res = await apiFetch<{ stay: HotelStay }>(
+        `/api/restaurant/hotel/stays/${selectedStay.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            roomId: editStayForm.roomId,
+            checkInDate: editStayForm.checkInDate,
+            checkOutDate: editStayForm.checkOutDate,
+            promoCode: editStayForm.promoCode.trim(),
+            companyId: editStayForm.companyId || null,
+            notes: editStayForm.notes,
+          }),
+        },
+      );
+      setSelectedStay(res.stay);
+      setEditStayOpen(false);
+      setPaymentForm((prev) => ({ ...prev, amountXof: res.stay.balanceDueXof }));
+      notify('Séjour modifié et tarification recalculée.', 'success');
+      await loadData();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Modification impossible.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleOpenHistory = async (stay: HotelStay) => {
+    try {
+      const res = await apiFetch<{ history: HotelStayHistoryEntry[] }>(
+        `/api/restaurant/hotel/stays/${stay.id}/history`,
+      );
+      setHistoryModal({ reference: stay.reference, entries: res.history || [] });
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Impossible de charger l’historique.', 'error');
     }
   };
 
@@ -488,7 +769,7 @@ export function HotelStaysPage() {
           {canWrite && (
             <button
               type="button"
-              onClick={() => setCreateOpen(true)}
+              onClick={openCreateModal}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#1F6F5C] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#185849] cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -641,6 +922,38 @@ export function HotelStaysPage() {
               </button>
             </div>
             <form onSubmit={handleCreateStay} className="p-5 space-y-4 text-xs">
+              {/* Mode simple / multi-chambres */}
+              <div className="inline-flex items-center p-0.5 rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)]">
+                <button
+                  type="button"
+                  onClick={() => setBookingMode('SINGLE')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    bookingMode === 'SINGLE'
+                      ? 'bg-[var(--rm-surface)] text-[var(--rm-ink)] shadow-sm'
+                      : 'text-[var(--rm-ink-muted)]'
+                  }`}
+                >
+                  Chambre unique
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBookingMode('MULTI');
+                    if (selectedRoomIds.length === 0 && stayForm.roomId) {
+                      setSelectedRoomIds([stayForm.roomId]);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    bookingMode === 'MULTI'
+                      ? 'bg-[var(--rm-surface)] text-[var(--rm-ink)] shadow-sm'
+                      : 'text-[var(--rm-ink-muted)]'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Multi-chambres</span>
+                </button>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block font-semibold text-[var(--rm-ink)] mb-1">
@@ -672,9 +985,9 @@ export function HotelStaysPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-[var(--rm-ink)] mb-1">
+              {bookingMode === 'SINGLE' ? (
+                <div className="space-y-2">
+                  <label className="block font-semibold text-[var(--rm-ink)]">
                     Chambre disponible{' '}
                     {checkingAvail && (
                       <span className="text-[var(--rm-ink-muted)]">(vérification…)</span>
@@ -703,35 +1016,165 @@ export function HotelStaysPage() {
                       ))
                     )}
                   </select>
+                  {conflictInfo?.conflict && (
+                    <div className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 text-[11px] font-bold text-rose-700 dark:text-rose-300">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{conflictInfo.message || 'Conflit détecté sur cette chambre.'}</span>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <label className="block font-semibold text-[var(--rm-ink)]">
+                    Sélectionnez les chambres ({selectedRoomIds.length} choisie{selectedRoomIds.length > 1 ? 's' : ''})
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-36 overflow-y-auto rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] p-2">
+                    {availableRooms.length === 0 ? (
+                      <span className="col-span-full text-[var(--rm-ink-muted)] py-2 text-center">
+                        Aucune chambre disponible sur cette période.
+                      </span>
+                    ) : (
+                      availableRooms.map((r) => {
+                        const checked = selectedRoomIds.includes(r.id);
+                        return (
+                          <label
+                            key={r.id}
+                            className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 cursor-pointer ${
+                              checked
+                                ? 'border-[#2E8A73] bg-[#2E8A73]/10 font-bold text-[var(--rm-ink)]'
+                                : 'border-[var(--rm-border)] bg-[var(--rm-surface)] text-[var(--rm-ink-muted)]'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => {
+                                setSelectedRoomIds((prev) =>
+                                  e.target.checked
+                                    ? [...prev, r.id]
+                                    : prev.filter((id) => id !== r.id),
+                                );
+                              }}
+                            />
+                            <span className="truncate">Ch. {r.number}</span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Tarification certifiée, code promo & société */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-[var(--rm-ink)] mb-1">
+                    Compte société / agence (optionnel)
+                  </label>
+                  <select
+                    value={stayForm.companyId}
+                    onChange={(e) => setStayForm({ ...stayForm, companyId: e.target.value })}
+                    className="w-full rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 text-[var(--rm-ink)]"
+                  >
+                    <option value="">Tarif individuel standard</option>
+                    {companies.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} {c.discountPercent > 0 ? `(-${c.discountPercent}%)` : ''}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block font-semibold text-[var(--rm-ink)] mb-1">
-                    Tarif par nuit (FCFA)
+                    Code promo (optionnel)
                   </label>
                   <input
-                    required
-                    min={0}
-                    type="number"
-                    value={stayForm.nightlyRateXof}
-                    onChange={(e) =>
-                      setStayForm({
-                        ...stayForm,
-                        nightlyRateXof: Number(e.target.value),
-                      })
-                    }
-                    className="w-full rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 text-[var(--rm-ink)]"
+                    type="text"
+                    value={stayForm.promoCode}
+                    onChange={(e) => setStayForm({ ...stayForm, promoCode: e.target.value.toUpperCase() })}
+                    placeholder="EX: BIENVENUE10"
+                    className="w-full rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 text-[var(--rm-ink)] uppercase"
                   />
                 </div>
               </div>
 
-              <div className="rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-500/30 px-4 py-2.5 flex items-center justify-between">
-                <span className="font-semibold text-teal-900 dark:text-teal-200">
-                  Estimation hébergement ({previewNights} nuit
-                  {previewNights > 1 ? 's' : ''})
-                </span>
-                <span className="text-sm font-extrabold text-teal-900 dark:text-teal-200">
-                  {formatFcfa(previewTotal)}
-                </span>
+              {canManage ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)]/60 p-3">
+                  <div>
+                    <label className="block font-semibold text-[var(--rm-ink)] mb-1">
+                      Tarif dérogatoire / nuit
+                    </label>
+                    <input
+                      min={0}
+                      type="number"
+                      placeholder="Automatique"
+                      value={stayForm.overrideNightlyRateXof}
+                      onChange={(e) =>
+                        setStayForm({ ...stayForm, overrideNightlyRateXof: e.target.value })
+                      }
+                      className="w-full rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] px-3 py-1.5 text-[var(--rm-ink)] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[var(--rm-ink)] mb-1">
+                      Remise manuelle (XOF)
+                    </label>
+                    <input
+                      min={0}
+                      type="number"
+                      value={stayForm.manualDiscountXof}
+                      onChange={(e) =>
+                        setStayForm({ ...stayForm, manualDiscountXof: Number(e.target.value) })
+                      }
+                      className="w-full rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] px-3 py-1.5 text-[var(--rm-ink)] tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold text-[var(--rm-ink)] mb-1">
+                      Motif remise
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Ex: geste commercial"
+                      value={stayForm.manualDiscountReason}
+                      onChange={(e) =>
+                        setStayForm({ ...stayForm, manualDiscountReason: e.target.value })
+                      }
+                      className="w-full rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] px-3 py-1.5 text-[var(--rm-ink)]"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 text-[11px] text-[var(--rm-ink-muted)]">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>Tarification calculée automatiquement par le serveur (droit direction requis pour dérogation ou remise manuelle).</span>
+                </div>
+              )}
+
+              {/* Devis certifié temps réel */}
+              <div className="rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-500/30 px-4 py-3 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-teal-900 dark:text-teal-200">
+                    Devis serveur certifié ({previewNights} nuit{previewNights > 1 ? 's' : ''})
+                    {quoteLoading && <span className="ml-1.5 font-normal opacity-75">calcul…</span>}
+                  </span>
+                  <span className="text-sm font-extrabold text-teal-900 dark:text-teal-200 tabular-nums">
+                    {formatFcfa(previewTotal)}
+                  </span>
+                </div>
+                {quoteError && (
+                  <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400">
+                    {quoteError}
+                  </p>
+                )}
+                {liveQuote && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1 text-[11px] text-teal-900/90 dark:text-teal-100/90 tabular-nums border-t border-teal-200/70 dark:border-teal-500/20">
+                    <div>Base : <strong>{formatFcfa(liveQuote.baseSubtotalXof ?? liveQuote.subtotalXof)}</strong></div>
+                    <div>Major./Rem. : <strong>{formatFcfa((liveQuote.surchargeXof ?? 0) - liveQuote.discountXof)}</strong></div>
+                    <div>TVA ({liveQuote.vatRatePercent ?? 18}%) : <strong>{formatFcfa(liveQuote.vatAmountXof ?? 0)}</strong></div>
+                    <div>Taxe séjour : <strong>{formatFcfa(liveQuote.cityTaxTotalXof)}</strong></div>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -941,10 +1384,19 @@ export function HotelStaysPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={busy || availableRooms.length === 0}
+                  disabled={
+                    busy ||
+                    availableRooms.length === 0 ||
+                    (bookingMode === 'SINGLE' && Boolean(conflictInfo?.conflict)) ||
+                    (bookingMode === 'MULTI' && selectedRoomIds.length < 2)
+                  }
                   className="rounded-xl bg-[#1F6F5C] px-5 py-2 font-bold text-white hover:bg-[#185849] disabled:opacity-50 cursor-pointer"
                 >
-                  {busy ? 'Enregistrement…' : 'Créer le séjour'}
+                  {busy
+                    ? 'Enregistrement…'
+                    : bookingMode === 'MULTI'
+                      ? `Créer groupe (${selectedRoomIds.length} ch.)`
+                      : 'Créer le séjour'}
                 </button>
               </div>
             </form>
@@ -972,7 +1424,15 @@ export function HotelStaysPage() {
                   {selectedStay.guestName} · Ch. {selectedStay.roomNumber} ({selectedStay.roomTypeName}) · {formatShortDateFr(selectedStay.checkInDate)} → {formatShortDateFr(selectedStay.checkOutDate)}
                 </p>
               </div>
-              <div className="flex items-center gap-2 no-print">
+              <div className="flex flex-wrap items-center gap-2 no-print">
+                <button
+                  type="button"
+                  onClick={() => void handleOpenHistory(selectedStay)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--rm-border)] px-2.5 py-1.5 text-xs font-semibold text-[var(--rm-ink)] hover:bg-[var(--rm-surface-soft)] cursor-pointer"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  <span>Historique</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setMessageStay(selectedStay)}
@@ -1042,9 +1502,58 @@ export function HotelStaysPage() {
                 </div>
               </div>
 
+              {/* Décomposition tarifaire certifiée */}
+              <div className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)]/70 p-3 space-y-1.5">
+                <div className="text-[11px] font-extrabold text-[var(--rm-ink)]">
+                  Tarification certifiée (snapshot serveur XOF)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-[11px] tabular-nums">
+                  <div>
+                    <span className="text-[var(--rm-ink-muted)] block">Sous-total base</span>
+                    <strong>{formatFcfa(selectedStay.baseSubtotalXof ?? 0)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-[var(--rm-ink-muted)] block">Majorations</span>
+                    <strong>{formatFcfa(selectedStay.surchargeXof ?? 0)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-[var(--rm-ink-muted)] block">Remises</span>
+                    <strong className="text-emerald-600 dark:text-emerald-400">
+                      -{formatFcfa(selectedStay.discountXof ?? 0)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-[var(--rm-ink-muted)] block">Hébergement TTC</span>
+                    <strong>{formatFcfa(selectedStay.roomTotalXof ?? 0)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-[var(--rm-ink-muted)] block">TVA ({selectedStay.vatRatePercent ?? 18}%)</span>
+                    <strong>{formatFcfa(selectedStay.vatAmountXof ?? 0)}</strong>
+                  </div>
+                  <div>
+                    <span className="text-[var(--rm-ink-muted)] block">Taxe séjour</span>
+                    <strong>{formatFcfa(selectedStay.cityTaxTotalXof ?? 0)}</strong>
+                  </div>
+                </div>
+                {selectedStay.cancellationReason && (
+                  <p className="text-[11px] text-rose-700 dark:text-rose-300 pt-1 border-t border-[var(--rm-border)]">
+                    Motif ({HOTEL_STAY_STATUS_LABELS[selectedStay.status]}) : {selectedStay.cancellationReason}
+                  </p>
+                )}
+              </div>
+
               {/* Actions rapides cycle de vie */}
               {canWrite && (selectedStay.status === 'RESERVED' || selectedStay.status === 'CHECKED_IN') && (
                 <div className="flex flex-wrap items-center gap-2 no-print">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleOpenEditStay}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] px-3 py-2 font-bold text-[var(--rm-ink)] hover:bg-[var(--rm-surface-soft)] cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>Modifier dates / chambre</span>
+                  </button>
                   {selectedStay.status === 'RESERVED' && (
                     <>
                       <button
@@ -1059,7 +1568,14 @@ export function HotelStaysPage() {
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void handleStayAction(selectedStay.id, 'no-show')}
+                        onClick={() => {
+                          setCancelReason('');
+                          setCancelModal({
+                            action: 'no-show',
+                            stayId: selectedStay.id,
+                            reference: selectedStay.reference,
+                          });
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 font-bold text-amber-800 dark:text-amber-300 cursor-pointer"
                       >
                         <span>No-show</span>
@@ -1067,7 +1583,14 @@ export function HotelStaysPage() {
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void handleStayAction(selectedStay.id, 'cancel')}
+                        onClick={() => {
+                          setCancelReason('');
+                          setCancelModal({
+                            action: 'cancel',
+                            stayId: selectedStay.id,
+                            reference: selectedStay.reference,
+                          });
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/30 px-3 py-2 font-bold text-rose-700 dark:text-rose-300 cursor-pointer"
                       >
                         <Ban className="w-3.5 h-3.5" />
@@ -1099,6 +1622,85 @@ export function HotelStaysPage() {
                     </div>
                   )}
                 </div>
+              )}
+
+              {/* Séjour clôturé : lecture seule */}
+              {(selectedStay.status === 'CHECKED_OUT' ||
+                selectedStay.status === 'CANCELLED' ||
+                selectedStay.status === 'NO_SHOW') && (
+                <div className="flex items-center gap-2 rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 text-[11px] font-semibold text-[var(--rm-ink-muted)] no-print">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>Ce séjour est clôturé ({HOTEL_STAY_STATUS_LABELS[selectedStay.status]}) et ne peut plus être modifié ni rouvert.</span>
+                </div>
+              )}
+
+              {/* Panneau inline d'édition dates / chambre */}
+              {editStayOpen && (
+                <form
+                  onSubmit={handleUpdateStay}
+                  className="rounded-xl border border-[#2E8A73]/40 bg-[#2E8A73]/5 p-3 space-y-3 no-print"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-extrabold text-[var(--rm-ink)]">
+                      Modifier la réservation (recalcul tarifaire automatique)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setEditStayOpen(false)}
+                      className="text-[var(--rm-ink-muted)] hover:text-[var(--rm-ink)] cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <select
+                      required
+                      value={editStayForm.roomId}
+                      onChange={(e) => setEditStayForm({ ...editStayForm, roomId: e.target.value })}
+                      className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] px-2.5 py-2 text-[var(--rm-ink)]"
+                    >
+                      {rooms.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          Ch. {r.number} — {r.roomTypeName}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      required
+                      type="date"
+                      value={editStayForm.checkInDate}
+                      onChange={(e) =>
+                        setEditStayForm({ ...editStayForm, checkInDate: e.target.value })
+                      }
+                      className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] px-2.5 py-2 text-[var(--rm-ink)]"
+                    />
+                    <input
+                      required
+                      type="date"
+                      value={editStayForm.checkOutDate}
+                      onChange={(e) =>
+                        setEditStayForm({ ...editStayForm, checkOutDate: e.target.value })
+                      }
+                      className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface)] px-2.5 py-2 text-[var(--rm-ink)]"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditStayOpen(false)}
+                      className="rounded-xl border border-[var(--rm-border)] px-3 py-1.5 font-semibold text-[var(--rm-ink)] cursor-pointer"
+                    >
+                      Annuler
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busy}
+                      className="rounded-xl bg-[#1F6F5C] px-4 py-1.5 font-bold text-white cursor-pointer"
+                    >
+                      Enregistrer
+                    </button>
+                  </div>
+                </form>
               )}
 
               {/* Prestations du folio */}
@@ -1435,6 +2037,105 @@ export function HotelStaysPage() {
         signedByName={viewingSignatureItem?.signedByName}
         signedAt={viewingSignatureItem?.signedAt}
       />
+
+      {/* Modal motif d'annulation / no-show */}
+      {cancelModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-md rounded-2xl border border-[var(--rm-border)] bg-[var(--rm-surface)] shadow-2xl p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-extrabold text-[var(--rm-ink)]">
+                {cancelModal.action === 'cancel' ? 'Annuler la réservation' : 'Marquer en No-show'} ({cancelModal.reference})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCancelModal(null)}
+                className="p-1 text-[var(--rm-ink-muted)] hover:text-[var(--rm-ink)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="block font-semibold text-[var(--rm-ink)] mb-1">
+                Motif (journalisé dans l’audit)
+              </label>
+              <textarea
+                rows={3}
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                placeholder="Ex. Désistement client, report de vol..."
+                className="w-full rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 text-[var(--rm-ink)]"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCancelModal(null)}
+                className="rounded-xl border border-[var(--rm-border)] px-4 py-2 font-semibold text-[var(--rm-ink)] cursor-pointer"
+              >
+                Retour
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleStayAction(cancelModal.stayId, cancelModal.action, cancelReason)}
+                className={`rounded-xl px-4 py-2 font-bold text-white cursor-pointer ${
+                  cancelModal.action === 'cancel' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-amber-600 hover:bg-amber-700'
+                }`}
+              >
+                Confirmer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal historique d'audit */}
+      {historyModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-[var(--rm-border)] bg-[var(--rm-surface)] shadow-2xl p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-[var(--rm-border)] pb-3">
+              <h3 className="text-sm font-extrabold text-[var(--rm-ink)] flex items-center gap-2">
+                <Clock className="w-4 h-4 text-[#2E8A73]" />
+                <span>Historique — {historyModal.reference}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setHistoryModal(null)}
+                className="p-1 text-[var(--rm-ink-muted)] hover:text-[var(--rm-ink)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-80 overflow-y-auto space-y-2">
+              {historyModal.entries.length === 0 ? (
+                <p className="text-center text-[var(--rm-ink-muted)] py-6">
+                  Aucun événement d’audit enregistré pour ce séjour.
+                </p>
+              ) : (
+                historyModal.entries.map((entry) => (
+                  <div
+                    key={entry.id}
+                    className="rounded-xl border border-[var(--rm-border)] bg-[var(--rm-surface-soft)] px-3 py-2 space-y-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-[var(--rm-ink)]">{entry.action}</span>
+                      <span className="text-[10px] text-[var(--rm-ink-muted)] tabular-nums">
+                        {entry.createdAt ? new Date(entry.createdAt).toLocaleString('fr-FR') : ''}
+                      </span>
+                    </div>
+                    {entry.details && (
+                      <p className="text-[11px] text-[var(--rm-ink-muted)]">{entry.details}</p>
+                    )}
+                    <p className="text-[10px] text-[var(--rm-ink-muted)]">
+                      Par : {entry.actorEmail || 'Système'} ({entry.actorRole || '—'})
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </RestaurantLayout>
   );
 }

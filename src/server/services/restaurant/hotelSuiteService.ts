@@ -1,12 +1,25 @@
 import crypto from 'node:crypto';
 import type { Knex } from 'knex';
 import { type AuthContext, recordAudit } from '../../auth.ts';
-import { getKnex, runWithBypassRls, withTransaction } from '../../knex.ts';
+import { runWithBypassRls, withTransaction } from '../../knex.ts';
 import { broadcastRestaurantEvent } from '../../ws.ts';
 import { AppError } from '../errors.ts';
 import { assertTenantId, escapeCsvCell } from './shared.ts';
 import { addFolioItem, getStayDetail, listStays, recalcStayTotals } from './hotelService.ts';
 import { getHotelSettings } from './hotelSettingsService.ts';
+import {
+  assertNoRoomOverlapOrBlock,
+  assertValidStayDates,
+  mapBookingDbError,
+} from './hotelStayStateMachine.ts';
+import {
+  buildPricingColumnValues,
+  calculateServerPriceQuote,
+  CITY_TAX_LINE_PREFIX,
+  computeStayPriceQuoteInTrx,
+  roundXof,
+  syncStayPricingFolioLines,
+} from './hotelPricingService.ts';
 import { restaurantRepository } from '../../repositories/restaurantRepository.ts';
 import {
   computeHotelNights,
@@ -101,25 +114,27 @@ function mapGuestRow(row: Record<string, unknown>): HotelGuest {
 
 export async function listGuests(rid: string, search?: string): Promise<HotelGuest[]> {
   assertTenantId(rid);
-  const kx = getKnex();
-  let query = kx('hotel_guests').where({ restaurant_id: rid }).orderBy('full_name', 'asc');
-  if (search && search.trim()) {
-    const like = `%${search.trim().toLowerCase()}%`;
-    query = query.andWhere((qb) => {
-      qb.whereRaw('LOWER(full_name) LIKE ?', [like])
-        .orWhereRaw('LOWER(phone) LIKE ?', [like])
-        .orWhereRaw('LOWER(email) LIKE ?', [like])
-        .orWhereRaw('LOWER(id_number) LIKE ?', [like]);
-    });
-  }
-  const rows = (await query) as Record<string, unknown>[];
-  const staysRows = (await kx('hotel_stays')
-    .where({ restaurant_id: rid })
-    .whereNotIn('status', ['CANCELLED'])
-    .select('guest_id', 'guest_phone', 'guest_name', 'total_charges_xof', 'check_in_date')) as Record<
-    string,
-    unknown
-  >[];
+  const { rows, staysRows } = await withTransaction(async (trx) => {
+    let query = trx('hotel_guests').where({ restaurant_id: rid }).orderBy('full_name', 'asc');
+    if (search && search.trim()) {
+      const like = `%${search.trim().toLowerCase()}%`;
+      query = query.andWhere((qb) => {
+        qb.whereRaw('LOWER(full_name) LIKE ?', [like])
+          .orWhereRaw('LOWER(phone) LIKE ?', [like])
+          .orWhereRaw('LOWER(email) LIKE ?', [like])
+          .orWhereRaw('LOWER(id_number) LIKE ?', [like]);
+      });
+    }
+    const gRows = (await query) as Record<string, unknown>[];
+    const sRows = (await trx('hotel_stays')
+      .where({ restaurant_id: rid })
+      .whereNotIn('status', ['CANCELLED'])
+      .select('guest_id', 'guest_phone', 'guest_name', 'total_charges_xof', 'check_in_date')) as Record<
+      string,
+      unknown
+    >[];
+    return { rows: gRows, staysRows: sRows };
+  });
 
   const statsByGuestId = new Map<string, { count: number; total: number; lastDate: string | null }>();
   for (const s of staysRows) {
@@ -151,7 +166,6 @@ export async function createGuest(
   input: Partial<HotelGuest> & { fullName: string },
 ): Promise<HotelGuest> {
   assertTenantId(rid);
-  const kx = getKnex();
   const id = newId('hgu');
   const now = new Date().toISOString();
   const row = {
@@ -163,23 +177,25 @@ export async function createGuest(
     id_type: input.idType || 'CNI',
     id_number: (input.idNumber || '').trim(),
     nationality: (input.nationality || '').trim(),
-    vip_status: Boolean(input.vipStatus),
-    blacklisted: Boolean(input.blacklisted),
+    vip_status: input.vipStatus ? 1 : 0,
+    blacklisted: input.blacklisted ? 1 : 0,
     preferences: (input.preferences || '').trim(),
     notes: (input.notes || '').trim(),
     created_at: now,
     updated_at: now,
   };
-  await kx('hotel_guests').insert(row);
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_GUEST_CREATED',
-    targetType: 'HOTEL_GUEST',
-    targetId: id,
-    details: row.full_name,
+  await withTransaction(async (trx) => {
+    await trx('hotel_guests').insert(row);
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_GUEST_CREATED',
+      targetType: 'HOTEL_GUEST',
+      targetId: id,
+      details: row.full_name,
+    });
   });
   return mapGuestRow(row);
 }
@@ -191,56 +207,59 @@ export async function updateGuest(
   input: Partial<HotelGuest>,
 ): Promise<HotelGuest> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = (await kx('hotel_guests').where({ id, restaurant_id: rid }).first()) as
-    | Record<string, unknown>
-    | undefined;
-  if (!existing) throw new AppError(404, 'Fiche client introuvable.');
-  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
-  if (input.fullName !== undefined) patch.full_name = input.fullName.trim();
-  if (input.phone !== undefined) patch.phone = input.phone.trim();
-  if (input.email !== undefined) patch.email = input.email.trim();
-  if (input.idType !== undefined) patch.id_type = input.idType;
-  if (input.idNumber !== undefined) patch.id_number = input.idNumber.trim();
-  if (input.nationality !== undefined) patch.nationality = input.nationality.trim();
-  if (input.vipStatus !== undefined) patch.vip_status = Boolean(input.vipStatus);
-  if (input.blacklisted !== undefined) patch.blacklisted = Boolean(input.blacklisted);
-  if (input.preferences !== undefined) patch.preferences = input.preferences.trim();
-  if (input.notes !== undefined) patch.notes = input.notes.trim();
-  await kx('hotel_guests').where({ id, restaurant_id: rid }).update(patch);
-  const updated = (await kx('hotel_guests').where({ id, restaurant_id: rid }).first()) as Record<
-    string,
-    unknown
-  >;
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_GUEST_UPDATED',
-    targetType: 'HOTEL_GUEST',
-    targetId: id,
-    details: String(updated.full_name),
+  const updated = await withTransaction(async (trx) => {
+    const existing = (await trx('hotel_guests').where({ id, restaurant_id: rid }).first()) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) throw new AppError(404, 'Fiche client introuvable.');
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (input.fullName !== undefined) patch.full_name = input.fullName.trim();
+    if (input.phone !== undefined) patch.phone = input.phone.trim();
+    if (input.email !== undefined) patch.email = input.email.trim();
+    if (input.idType !== undefined) patch.id_type = input.idType;
+    if (input.idNumber !== undefined) patch.id_number = input.idNumber.trim();
+    if (input.nationality !== undefined) patch.nationality = input.nationality.trim();
+    if (input.vipStatus !== undefined) patch.vip_status = input.vipStatus ? 1 : 0;
+    if (input.blacklisted !== undefined) patch.blacklisted = input.blacklisted ? 1 : 0;
+    if (input.preferences !== undefined) patch.preferences = input.preferences.trim();
+    if (input.notes !== undefined) patch.notes = input.notes.trim();
+    await trx('hotel_guests').where({ id, restaurant_id: rid }).update(patch);
+    const next = (await trx('hotel_guests').where({ id, restaurant_id: rid }).first()) as Record<
+      string,
+      unknown
+    >;
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_GUEST_UPDATED',
+      targetType: 'HOTEL_GUEST',
+      targetId: id,
+      details: String(next.full_name),
+    });
+    return next;
   });
   return mapGuestRow(updated);
 }
 
 export async function deleteGuest(rid: string, auth: AuthContext, id: string): Promise<void> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_guests').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Fiche client introuvable.');
-  await kx('hotel_stays').where({ restaurant_id: rid, guest_id: id }).update({ guest_id: null });
-  await kx('hotel_guests').where({ id, restaurant_id: rid }).del();
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_GUEST_DELETED',
-    targetType: 'HOTEL_GUEST',
-    targetId: id,
-    details: 'Fiche client supprimée',
+  await withTransaction(async (trx) => {
+    const existing = await trx('hotel_guests').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Fiche client introuvable.');
+    await trx('hotel_stays').where({ restaurant_id: rid, guest_id: id }).update({ guest_id: null });
+    await trx('hotel_guests').where({ id, restaurant_id: rid }).del();
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_GUEST_DELETED',
+      targetType: 'HOTEL_GUEST',
+      targetId: id,
+      details: 'Fiche client supprimée',
+    });
   });
 }
 
@@ -272,15 +291,17 @@ function mapCompanyRow(row: Record<string, unknown>): HotelCompany {
 
 export async function listCompanies(rid: string): Promise<HotelCompany[]> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const rows = (await kx('hotel_companies')
-    .where({ restaurant_id: rid })
-    .orderBy('name', 'asc')) as Record<string, unknown>[];
-  const stays = (await kx('hotel_stays')
-    .where({ restaurant_id: rid })
-    .whereNotNull('company_id')
-    .whereNotIn('status', ['CANCELLED'])
-    .select('company_id', 'total_charges_xof', 'total_paid_xof')) as Record<string, unknown>[];
+  const { rows, stays } = await withTransaction(async (trx) => {
+    const cRows = (await trx('hotel_companies')
+      .where({ restaurant_id: rid })
+      .orderBy('name', 'asc')) as Record<string, unknown>[];
+    const sRows = (await trx('hotel_stays')
+      .where({ restaurant_id: rid })
+      .whereNotNull('company_id')
+      .whereNotIn('status', ['CANCELLED'])
+      .select('company_id', 'total_charges_xof', 'total_paid_xof')) as Record<string, unknown>[];
+    return { rows: cRows, stays: sRows };
+  });
 
   const agg = new Map<string, { count: number; billed: number; outstanding: number }>();
   for (const s of stays) {
@@ -313,7 +334,6 @@ export async function createCompany(
   input: Partial<HotelCompany> & { name: string },
 ): Promise<HotelCompany> {
   assertTenantId(rid);
-  const kx = getKnex();
   const id = newId('hcp');
   const now = new Date().toISOString();
   const row = {
@@ -328,20 +348,22 @@ export async function createCompany(
     credit_limit_xof: Math.round(Number(input.creditLimitXof || 0)),
     billing_address: (input.billingAddress || '').trim(),
     notes: (input.notes || '').trim(),
-    active: input.active !== undefined ? Boolean(input.active) : true,
+    active: input.active !== undefined ? (input.active ? 1 : 0) : 1,
     created_at: now,
     updated_at: now,
   };
-  await kx('hotel_companies').insert(row);
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_COMPANY_CREATED',
-    targetType: 'HOTEL_COMPANY',
-    targetId: id,
-    details: row.name,
+  await withTransaction(async (trx) => {
+    await trx('hotel_companies').insert(row);
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_COMPANY_CREATED',
+      targetType: 'HOTEL_COMPANY',
+      targetId: id,
+      details: row.name,
+    });
   });
   return mapCompanyRow(row);
 }
@@ -353,54 +375,57 @@ export async function updateCompany(
   input: Partial<HotelCompany>,
 ): Promise<HotelCompany> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_companies').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Compte entreprise introuvable.');
-  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
-  if (input.name !== undefined) patch.name = input.name.trim();
-  if (input.contactName !== undefined) patch.contact_name = input.contactName.trim();
-  if (input.email !== undefined) patch.email = input.email.trim();
-  if (input.phone !== undefined) patch.phone = input.phone.trim();
-  if (input.taxId !== undefined) patch.tax_id = input.taxId.trim();
-  if (input.discountPercent !== undefined) patch.discount_percent = Number(input.discountPercent);
-  if (input.creditLimitXof !== undefined) patch.credit_limit_xof = Math.round(input.creditLimitXof);
-  if (input.billingAddress !== undefined) patch.billing_address = input.billingAddress.trim();
-  if (input.notes !== undefined) patch.notes = input.notes.trim();
-  if (input.active !== undefined) patch.active = Boolean(input.active);
-  await kx('hotel_companies').where({ id, restaurant_id: rid }).update(patch);
-  const updated = (await kx('hotel_companies').where({ id, restaurant_id: rid }).first()) as Record<
-    string,
-    unknown
-  >;
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_COMPANY_UPDATED',
-    targetType: 'HOTEL_COMPANY',
-    targetId: id,
-    details: String(updated.name),
+  const updated = await withTransaction(async (trx) => {
+    const existing = await trx('hotel_companies').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Compte entreprise introuvable.');
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (input.name !== undefined) patch.name = input.name.trim();
+    if (input.contactName !== undefined) patch.contact_name = input.contactName.trim();
+    if (input.email !== undefined) patch.email = input.email.trim();
+    if (input.phone !== undefined) patch.phone = input.phone.trim();
+    if (input.taxId !== undefined) patch.tax_id = input.taxId.trim();
+    if (input.discountPercent !== undefined) patch.discount_percent = Number(input.discountPercent);
+    if (input.creditLimitXof !== undefined) patch.credit_limit_xof = Math.round(input.creditLimitXof);
+    if (input.billingAddress !== undefined) patch.billing_address = input.billingAddress.trim();
+    if (input.notes !== undefined) patch.notes = input.notes.trim();
+    if (input.active !== undefined) patch.active = input.active ? 1 : 0;
+    await trx('hotel_companies').where({ id, restaurant_id: rid }).update(patch);
+    const next = (await trx('hotel_companies').where({ id, restaurant_id: rid }).first()) as Record<
+      string,
+      unknown
+    >;
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_COMPANY_UPDATED',
+      targetType: 'HOTEL_COMPANY',
+      targetId: id,
+      details: String(next.name),
+    });
+    return next;
   });
   return mapCompanyRow(updated);
 }
 
 export async function deleteCompany(rid: string, auth: AuthContext, id: string): Promise<void> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_companies').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Compte entreprise introuvable.');
-  await kx('hotel_stays').where({ restaurant_id: rid, company_id: id }).update({ company_id: null });
-  await kx('hotel_companies').where({ id, restaurant_id: rid }).del();
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_COMPANY_DELETED',
-    targetType: 'HOTEL_COMPANY',
-    targetId: id,
-    details: 'Compte entreprise supprimé',
+  await withTransaction(async (trx) => {
+    const existing = await trx('hotel_companies').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Compte entreprise introuvable.');
+    await trx('hotel_stays').where({ restaurant_id: rid, company_id: id }).update({ company_id: null });
+    await trx('hotel_companies').where({ id, restaurant_id: rid }).del();
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_COMPANY_DELETED',
+      targetType: 'HOTEL_COMPANY',
+      targetId: id,
+      details: 'Compte entreprise supprimé',
+    });
   });
 }
 
@@ -438,13 +463,14 @@ function mapRateRuleRow(row: Record<string, unknown>): HotelRateRule {
 
 export async function listRateRules(rid: string): Promise<HotelRateRule[]> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const rows = (await kx('hotel_rate_rules as rr')
-    .leftJoin('hotel_room_types as rt', 'rt.id', 'rr.room_type_id')
-    .where({ 'rr.restaurant_id': rid })
-    .select('rr.*', 'rt.name as room_type_name')
-    .orderBy('rr.created_at', 'desc')) as Record<string, unknown>[];
-  return rows.map(mapRateRuleRow);
+  return withTransaction(async (trx) => {
+    const rows = (await trx('hotel_rate_rules as rr')
+      .leftJoin('hotel_room_types as rt', 'rt.id', 'rr.room_type_id')
+      .where({ 'rr.restaurant_id': rid })
+      .select('rr.*', 'rt.name as room_type_name')
+      .orderBy('rr.created_at', 'desc')) as Record<string, unknown>[];
+    return rows.map(mapRateRuleRow);
+  });
 }
 
 export async function createRateRule(
@@ -453,7 +479,6 @@ export async function createRateRule(
   input: Partial<HotelRateRule> & { name: string; ruleType: HotelRateRuleType; modifierValue: number },
 ): Promise<HotelRateRule> {
   assertTenantId(rid);
-  const kx = getKnex();
   const id = newId('hrr');
   const now = new Date().toISOString();
   const row = {
@@ -469,20 +494,28 @@ export async function createRateRule(
     promo_code: (input.promoCode || '').trim().toUpperCase(),
     modifier_type: input.modifierType || 'PERCENT',
     modifier_value: Number(input.modifierValue),
-    active: input.active !== undefined ? Boolean(input.active) : true,
+    active: input.active !== undefined ? (input.active ? 1 : 0) : 1,
     created_at: now,
     updated_at: now,
   };
-  await kx('hotel_rate_rules').insert(row);
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_RATE_RULE_CREATED',
-    targetType: 'HOTEL_RATE_RULE',
-    targetId: id,
-    details: row.name,
+  await withTransaction(async (trx) => {
+    if (row.room_type_id) {
+      const rt = await trx('hotel_room_types')
+        .where({ id: row.room_type_id, restaurant_id: rid })
+        .first();
+      if (!rt) throw new AppError(404, 'Type de chambre introuvable pour cet établissement.');
+    }
+    await trx('hotel_rate_rules').insert(row);
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_RATE_RULE_CREATED',
+      targetType: 'HOTEL_RATE_RULE',
+      targetId: id,
+      details: row.name,
+    });
   });
   return mapRateRuleRow(row);
 }
@@ -494,54 +527,63 @@ export async function updateRateRule(
   input: Partial<HotelRateRule>,
 ): Promise<HotelRateRule> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_rate_rules').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Règle tarifaire introuvable.');
-  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
-  if (input.name !== undefined) patch.name = input.name.trim();
-  if (input.ruleType !== undefined) patch.rule_type = input.ruleType;
-  if (input.roomTypeId !== undefined) patch.room_type_id = input.roomTypeId || null;
-  if (input.startDate !== undefined) patch.start_date = input.startDate || null;
-  if (input.endDate !== undefined) patch.end_date = input.endDate || null;
-  if (input.daysOfWeek !== undefined) patch.days_of_week_json = JSON.stringify(input.daysOfWeek);
-  if (input.minNights !== undefined) patch.min_nights = Math.max(1, input.minNights);
-  if (input.promoCode !== undefined) patch.promo_code = input.promoCode.trim().toUpperCase();
-  if (input.modifierType !== undefined) patch.modifier_type = input.modifierType;
-  if (input.modifierValue !== undefined) patch.modifier_value = input.modifierValue;
-  if (input.active !== undefined) patch.active = Boolean(input.active);
-  await kx('hotel_rate_rules').where({ id, restaurant_id: rid }).update(patch);
-  const updated = (await kx('hotel_rate_rules').where({ id, restaurant_id: rid }).first()) as Record<
-    string,
-    unknown
-  >;
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_RATE_RULE_UPDATED',
-    targetType: 'HOTEL_RATE_RULE',
-    targetId: id,
-    details: String(updated.name),
+  const updated = await withTransaction(async (trx) => {
+    const existing = await trx('hotel_rate_rules').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Règle tarifaire introuvable.');
+    if (input.roomTypeId) {
+      const rt = await trx('hotel_room_types')
+        .where({ id: input.roomTypeId, restaurant_id: rid })
+        .first();
+      if (!rt) throw new AppError(404, 'Type de chambre introuvable pour cet établissement.');
+    }
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (input.name !== undefined) patch.name = input.name.trim();
+    if (input.ruleType !== undefined) patch.rule_type = input.ruleType;
+    if (input.roomTypeId !== undefined) patch.room_type_id = input.roomTypeId || null;
+    if (input.startDate !== undefined) patch.start_date = input.startDate || null;
+    if (input.endDate !== undefined) patch.end_date = input.endDate || null;
+    if (input.daysOfWeek !== undefined) patch.days_of_week_json = JSON.stringify(input.daysOfWeek);
+    if (input.minNights !== undefined) patch.min_nights = Math.max(1, input.minNights);
+    if (input.promoCode !== undefined) patch.promo_code = input.promoCode.trim().toUpperCase();
+    if (input.modifierType !== undefined) patch.modifier_type = input.modifierType;
+    if (input.modifierValue !== undefined) patch.modifier_value = input.modifierValue;
+    if (input.active !== undefined) patch.active = input.active ? 1 : 0;
+    await trx('hotel_rate_rules').where({ id, restaurant_id: rid }).update(patch);
+    const next = (await trx('hotel_rate_rules').where({ id, restaurant_id: rid }).first()) as Record<
+      string,
+      unknown
+    >;
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_RATE_RULE_UPDATED',
+      targetType: 'HOTEL_RATE_RULE',
+      targetId: id,
+      details: String(next.name),
+    });
+    return next;
   });
   return mapRateRuleRow(updated);
 }
 
 export async function deleteRateRule(rid: string, auth: AuthContext, id: string): Promise<void> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_rate_rules').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Règle tarifaire introuvable.');
-  await kx('hotel_rate_rules').where({ id, restaurant_id: rid }).del();
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_RATE_RULE_DELETED',
-    targetType: 'HOTEL_RATE_RULE',
-    targetId: id,
-    details: 'Règle tarifaire supprimée',
+  await withTransaction(async (trx) => {
+    const existing = await trx('hotel_rate_rules').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Règle tarifaire introuvable.');
+    await trx('hotel_rate_rules').where({ id, restaurant_id: rid }).del();
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_RATE_RULE_DELETED',
+      targetType: 'HOTEL_RATE_RULE',
+      targetId: id,
+      details: 'Règle tarifaire supprimée',
+    });
   });
 }
 
@@ -553,122 +595,34 @@ export async function calculatePriceQuote(
     checkOutDate: string;
     promoCode?: string;
     companyId?: string;
+    overrideNightlyRateXof?: number | null;
+    manualDiscountXof?: number | null;
+    manualDiscountReason?: string | null;
   },
+  actor?: AuthContext,
 ): Promise<HotelPriceQuote> {
-  assertTenantId(rid);
-  const nightsCount = computeHotelNights(params.checkInDate, params.checkOutDate);
-  if (nightsCount <= 0) {
-    throw new AppError(400, 'La date de départ doit être postérieure à la date d’arrivée.');
-  }
-  const kx = getKnex();
-  const rt = (await kx('hotel_room_types')
-    .where({ id: params.roomTypeId, restaurant_id: rid })
-    .first()) as Record<string, unknown> | undefined;
-  if (!rt) throw new AppError(404, 'Type de chambre introuvable.');
-
-  const baseRate = Math.round(Number(rt.base_rate_xof || 0));
-  const subtotal = baseRate * nightsCount;
-  const rules = (await listRateRules(rid)).filter(
-    (r) => r.active && (!r.roomTypeId || r.roomTypeId === params.roomTypeId),
-  );
-  const settings = await getHotelSettings(rid);
-
-  const nightDates: string[] = [];
-  const startMs = Date.parse(`${params.checkInDate}T00:00:00Z`);
-  for (let i = 0; i < nightsCount; i++) {
-    nightDates.push(new Date(startMs + i * 86_400_000).toISOString().slice(0, 10));
-  }
-
-  let total = subtotal;
-  const appliedRules: { name: string; amountXof: number }[] = [];
-  const promoUpper = (params.promoCode || '').trim().toUpperCase();
-
-  for (const r of rules) {
-    let delta = 0;
-    if (r.ruleType === 'SEASON') {
-      const matched = nightDates.filter(
-        (d) => (!r.startDate || d >= r.startDate) && (!r.endDate || d <= r.endDate),
-      ).length;
-      if (matched > 0) {
-        const perNightDelta =
-          r.modifierType === 'PERCENT' ? (baseRate * r.modifierValue) / 100 : r.modifierValue;
-        delta = Math.round(perNightDelta * matched);
-      }
-    } else if (r.ruleType === 'WEEKEND') {
-      const matched = nightDates.filter((d) => {
-        const dow = new Date(`${d}T00:00:00Z`).getUTCDay();
-        return r.daysOfWeek.length > 0 ? r.daysOfWeek.includes(dow) : dow === 5 || dow === 6;
-      }).length;
-      if (matched > 0) {
-        const perNightDelta =
-          r.modifierType === 'PERCENT' ? (baseRate * r.modifierValue) / 100 : r.modifierValue;
-        delta = Math.round(perNightDelta * matched);
-      }
-    } else if (r.ruleType === 'LONG_STAY') {
-      if (nightsCount >= r.minNights) {
-        delta =
-          r.modifierType === 'PERCENT'
-            ? Math.round((subtotal * r.modifierValue) / 100)
-            : Math.round(r.modifierValue);
-      }
-    } else if (r.ruleType === 'PROMO') {
-      if (promoUpper && r.promoCode && r.promoCode.toUpperCase() === promoUpper) {
-        const withinDates =
-          (!r.startDate || params.checkInDate >= r.startDate) &&
-          (!r.endDate || params.checkInDate <= r.endDate);
-        if (withinDates && nightsCount >= r.minNights) {
-          delta =
-            r.modifierType === 'PERCENT'
-              ? Math.round((subtotal * r.modifierValue) / 100)
-              : Math.round(r.modifierValue);
-        }
-      }
-    }
-
-    if (delta !== 0) {
-      total += delta;
-      appliedRules.push({ name: r.name, amountXof: delta });
-    }
-  }
-
-  if (params.companyId) {
-    const comp = (await kx('hotel_companies')
-      .where({ id: params.companyId, restaurant_id: rid, active: true })
-      .first()) as Record<string, unknown> | undefined;
-    if (comp && Number(comp.discount_percent || 0) > 0) {
-      const compDelta = -Math.round((subtotal * Number(comp.discount_percent)) / 100);
-      total += compDelta;
-      appliedRules.push({
-        name: `Remise entreprise (${String(comp.name)})`,
-        amountXof: compDelta,
-      });
-    }
-  }
-
-  total = Math.max(0, total);
-  const discountXof = Math.max(0, subtotal - total);
-  const cityTaxTotalXof = Math.max(0, Math.round(settings.cityTaxPerNightXof * nightsCount));
-
-  return {
-    roomTypeId: params.roomTypeId,
-    checkInDate: params.checkInDate,
-    checkOutDate: params.checkOutDate,
-    nightsCount,
-    baseNightlyRateXof: baseRate,
-    subtotalXof: subtotal,
-    appliedRules,
-    discountXof,
-    totalXof: total,
-    avgNightlyRateXof: Math.round(total / nightsCount),
-    cityTaxTotalXof,
-  };
+  return calculateServerPriceQuote(rid, params, actor);
 }
 
 // =========================================================================
 // 4. TICKETS DE MAINTENANCE
 // =========================================================================
 
+function safeParseJsonArray<T>(raw: unknown): T[] {
+  if (Array.isArray(raw)) return raw as T[];
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 function mapMaintenanceRow(row: Record<string, unknown>): HotelMaintenanceTicket {
+  const laborCostXof = Math.round(Number(row.labor_cost_xof || 0));
+  const partsCostXof = Math.round(Number(row.parts_cost_xof || 0));
+  const totalCostXof = Math.round(Number(row.total_cost_xof || laborCostXof + partsCostXof));
   return {
     id: String(row.id),
     restaurantId: String(row.restaurant_id),
@@ -680,8 +634,23 @@ function mapMaintenanceRow(row: Record<string, unknown>): HotelMaintenanceTicket
     priority: String(row.priority || 'MEDIUM') as HotelMaintenancePriority,
     status: String(row.status || 'OPEN') as HotelMaintenanceStatus,
     assignedTo: String(row.assigned_to || ''),
+    assignedEmployeeId: row.assigned_employee_id ? String(row.assigned_employee_id) : null,
     photoUrl: String(row.photo_url || ''),
+    attachments: safeParseJsonArray(row.attachments_json),
     blockRoom: toBool(row.block_room),
+    slaDueAt: row.sla_due_at ? String(row.sla_due_at) : null,
+    startedAt: row.started_at ? String(row.started_at) : null,
+    laborCostXof,
+    partsCostXof,
+    totalCostXof,
+    partsUsed: safeParseJsonArray(row.parts_used_json),
+    resolutionNotes: String(row.resolution_notes || ''),
+    validatedByUserId: row.validated_by_user_id ? String(row.validated_by_user_id) : null,
+    validatedByName: String(row.validated_by_name || ''),
+    validatedAt: row.validated_at ? String(row.validated_at) : null,
+    returnToServiceStatus: row.return_to_service_status
+      ? String(row.return_to_service_status)
+      : null,
     reportedAt: String(row.reported_at || ''),
     resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
     createdAt: String(row.created_at || ''),
@@ -694,15 +663,42 @@ export async function listMaintenanceTickets(
   status?: HotelMaintenanceStatus,
 ): Promise<HotelMaintenanceTicket[]> {
   assertTenantId(rid);
-  const kx = getKnex();
-  let query = kx('hotel_maintenance_tickets as mt')
-    .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
-    .where({ 'mt.restaurant_id': rid })
-    .select('mt.*', 'r.number as room_number')
-    .orderBy('mt.created_at', 'desc');
-  if (status) query = query.andWhere('mt.status', status);
-  const rows = (await query) as Record<string, unknown>[];
-  return rows.map(mapMaintenanceRow);
+  return withTransaction(async (trx) => {
+    let query = trx('hotel_maintenance_tickets as mt')
+      .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
+      .where({ 'mt.restaurant_id': rid })
+      .select('mt.*', 'r.number as room_number')
+      .orderBy('mt.created_at', 'desc');
+    if (status) query = query.andWhere('mt.status', status);
+    const rows = (await query) as Record<string, unknown>[];
+    return rows.map(mapMaintenanceRow);
+  });
+}
+
+export async function getRoomMaintenanceHistory(
+  rid: string,
+  roomId: string,
+): Promise<HotelMaintenanceTicket[]> {
+  assertTenantId(rid);
+  return withTransaction(async (trx) => {
+    const room = await trx('hotel_rooms').where({ id: roomId, restaurant_id: rid }).first();
+    if (!room) throw new AppError(404, 'Chambre introuvable.');
+    const rows = (await trx('hotel_maintenance_tickets as mt')
+      .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
+      .where({ 'mt.restaurant_id': rid, 'mt.room_id': roomId })
+      .select('mt.*', 'r.number as room_number')
+      .orderBy('mt.created_at', 'desc')) as Record<string, unknown>[];
+    return rows.map(mapMaintenanceRow);
+  });
+}
+
+function computePartsCost(
+  parts: Array<{ name: string; quantity: number; unitCostXof: number }>,
+): number {
+  return parts.reduce(
+    (sum, p) => sum + Math.max(0, Math.round(Number(p.quantity || 0) * Number(p.unitCostXof || 0))),
+    0,
+  );
 }
 
 export async function createMaintenanceTicket(
@@ -715,7 +711,12 @@ export async function createMaintenanceTicket(
     category?: HotelMaintenanceCategory;
     priority?: HotelMaintenancePriority;
     assignedTo?: string;
+    assignedEmployeeId?: string | null;
     photoUrl?: string;
+    attachments?: Array<{ name: string; url: string; mimeType?: string }>;
+    slaDueAt?: string | null;
+    laborCostXof?: number;
+    partsUsed?: Array<{ name: string; quantity: number; unitCostXof: number; inventoryItemId?: string | null }>;
     blockRoom?: boolean;
   },
 ): Promise<HotelMaintenanceTicket> {
@@ -723,9 +724,29 @@ export async function createMaintenanceTicket(
   const id = newId('hmt');
   const now = new Date().toISOString();
 
-  await withTransaction(async (trx) => {
+  const row = await withTransaction(async (trx) => {
     const room = await trx('hotel_rooms').where({ id: input.roomId, restaurant_id: rid }).first();
     if (!room) throw new AppError(404, 'Chambre introuvable.');
+
+    let assignedTo = (input.assignedTo || '').trim();
+    let assignedUserId: string | null = null;
+    if (input.assignedEmployeeId && (await trx.schema.hasTable('hotel_employees'))) {
+      const emp = (await trx('hotel_employees')
+        .where({ id: input.assignedEmployeeId, restaurant_id: rid })
+        .first()) as Record<string, unknown> | undefined;
+      if (!emp) throw new AppError(404, 'Technicien introuvable.');
+      assignedTo = String(emp.full_name || assignedTo);
+      assignedUserId = emp.linked_user_id ? String(emp.linked_user_id) : null;
+    }
+
+    const partsUsed = Array.isArray(input.partsUsed) ? input.partsUsed : [];
+    const laborCostXof = Math.max(0, Math.round(Number(input.laborCostXof || 0)));
+    const partsCostXof = computePartsCost(partsUsed);
+    const totalCostXof = laborCostXof + partsCostXof;
+    const attachments = Array.isArray(input.attachments)
+      ? input.attachments.map((a) => ({ ...a, uploadedAt: now }))
+      : [];
+    const photoUrl = (input.photoUrl || attachments[0]?.url || '').trim();
 
     await trx('hotel_maintenance_tickets').insert({
       id,
@@ -736,9 +757,22 @@ export async function createMaintenanceTicket(
       category: input.category || 'OTHER',
       priority: input.priority || 'MEDIUM',
       status: 'OPEN',
-      assigned_to: (input.assignedTo || '').trim(),
-      photo_url: (input.photoUrl || '').trim(),
-      block_room: Boolean(input.blockRoom),
+      assigned_to: assignedTo,
+      assigned_employee_id: input.assignedEmployeeId || null,
+      photo_url: photoUrl,
+      attachments_json: JSON.stringify(attachments),
+      block_room: input.blockRoom ? 1 : 0,
+      sla_due_at: input.slaDueAt || null,
+      started_at: null,
+      labor_cost_xof: laborCostXof,
+      parts_cost_xof: partsCostXof,
+      total_cost_xof: totalCostXof,
+      parts_used_json: JSON.stringify(partsUsed),
+      resolution_notes: '',
+      validated_by_user_id: null,
+      validated_by_name: '',
+      validated_at: null,
+      return_to_service_status: null,
       reported_at: now,
       resolved_at: null,
       created_at: now,
@@ -746,13 +780,38 @@ export async function createMaintenanceTicket(
     });
 
     if (input.blockRoom) {
-      await trx('hotel_rooms')
-        .where({ id: input.roomId, restaurant_id: rid })
-        .update({
-          status: 'MAINTENANCE',
-          housekeeping_note: `Maintenance : ${input.title.trim()}`,
-          updated_at: now,
-        });
+      const activeStay = await trx('hotel_stays')
+        .where({ restaurant_id: rid, room_id: input.roomId, status: 'CHECKED_IN' })
+        .first();
+      if (!activeStay) {
+        await trx('hotel_rooms')
+          .where({ id: input.roomId, restaurant_id: rid })
+          .update({
+            status: 'MAINTENANCE',
+            housekeeping_note: `Maintenance : ${input.title.trim()}`,
+            updated_at: now,
+          });
+      }
+    }
+
+    if (await trx.schema.hasTable('hotel_ops_notifications')) {
+      await trx('hotel_ops_notifications').insert({
+        id: newId('hon'),
+        restaurant_id: rid,
+        event_type: 'MAINTENANCE_ASSIGNED',
+        severity:
+          input.priority === 'URGENT' || input.priority === 'HIGH' ? 'URGENT' : 'INFO',
+        title: `Maintenance Ch. ${String(room.number)} : ${input.title.trim()}`,
+        message: assignedTo ? `Attribué à ${assignedTo}` : 'À attribuer à un technicien',
+        target_department: 'MAINTENANCE',
+        target_employee_id: input.assignedEmployeeId || null,
+        target_user_id: assignedUserId,
+        entity_type: 'MAINTENANCE_TICKET',
+        entity_id: id,
+        is_read: 0,
+        read_at: null,
+        created_at: now,
+      });
     }
 
     await recordAudit(trx, {
@@ -763,16 +822,17 @@ export async function createMaintenanceTicket(
       action: 'HOTEL_MAINTENANCE_CREATED',
       targetType: 'HOTEL_MAINTENANCE',
       targetId: id,
-      details: `${input.title} (blocage: ${Boolean(input.blockRoom)})`,
+      details: `${input.title} (blocage: ${Boolean(input.blockRoom)}, coût: ${totalCostXof} XOF)`,
     });
+
+    return (await trx('hotel_maintenance_tickets as mt')
+      .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
+      .where({ 'mt.id': id, 'mt.restaurant_id': rid })
+      .select('mt.*', 'r.number as room_number')
+      .first()) as Record<string, unknown>;
   });
 
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'maintenance', id });
-  const row = (await getKnex()('hotel_maintenance_tickets as mt')
-    .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
-    .where({ 'mt.id': id, 'mt.restaurant_id': rid })
-    .select('mt.*', 'r.number as room_number')
-    .first()) as Record<string, unknown>;
   return mapMaintenanceRow(row);
 }
 
@@ -787,14 +847,21 @@ export async function updateMaintenanceTicket(
     priority?: HotelMaintenancePriority;
     status?: HotelMaintenanceStatus;
     assignedTo?: string;
+    assignedEmployeeId?: string | null;
+    photoUrl?: string;
+    attachments?: Array<{ name: string; url: string; mimeType?: string }>;
+    slaDueAt?: string | null;
+    laborCostXof?: number;
+    partsUsed?: Array<{ name: string; quantity: number; unitCostXof: number; inventoryItemId?: string | null }>;
+    resolutionNotes?: string;
     blockRoom?: boolean;
-    releaseRoomStatus?: 'AVAILABLE' | 'DIRTY';
+    releaseRoomStatus?: 'AVAILABLE' | 'DIRTY' | 'INSPECTION';
   },
 ): Promise<HotelMaintenanceTicket> {
   assertTenantId(rid);
   const now = new Date().toISOString();
 
-  await withTransaction(async (trx) => {
+  const row = await withTransaction(async (trx) => {
     const existing = (await trx('hotel_maintenance_tickets')
       .where({ id, restaurant_id: rid })
       .first()) as Record<string, unknown> | undefined;
@@ -805,12 +872,65 @@ export async function updateMaintenanceTicket(
     if (input.description !== undefined) patch.description = input.description.trim();
     if (input.category !== undefined) patch.category = input.category;
     if (input.priority !== undefined) patch.priority = input.priority;
-    if (input.assignedTo !== undefined) patch.assigned_to = input.assignedTo.trim();
-    if (input.blockRoom !== undefined) patch.block_room = Boolean(input.blockRoom);
+    if (input.slaDueAt !== undefined) patch.sla_due_at = input.slaDueAt;
+    if (input.resolutionNotes !== undefined) patch.resolution_notes = input.resolutionNotes.trim();
+    if (input.photoUrl !== undefined) patch.photo_url = input.photoUrl.trim();
+    if (input.attachments !== undefined) {
+      patch.attachments_json = JSON.stringify(
+        input.attachments.map((a) => ({ ...a, uploadedAt: now })),
+      );
+    }
+
+    if (input.assignedEmployeeId !== undefined) {
+      if (input.assignedEmployeeId && (await trx.schema.hasTable('hotel_employees'))) {
+        const emp = (await trx('hotel_employees')
+          .where({ id: input.assignedEmployeeId, restaurant_id: rid })
+          .first()) as Record<string, unknown> | undefined;
+        if (!emp) throw new AppError(404, 'Technicien introuvable.');
+        patch.assigned_employee_id = input.assignedEmployeeId;
+        patch.assigned_to = String(emp.full_name || '');
+      } else {
+        patch.assigned_employee_id = null;
+        if (input.assignedTo !== undefined) patch.assigned_to = input.assignedTo.trim();
+      }
+    } else if (input.assignedTo !== undefined) {
+      patch.assigned_to = input.assignedTo.trim();
+    }
+
+    const nextLabor =
+      input.laborCostXof !== undefined
+        ? Math.max(0, Math.round(Number(input.laborCostXof || 0)))
+        : Math.round(Number(existing.labor_cost_xof || 0));
+    const nextParts =
+      input.partsUsed !== undefined
+        ? input.partsUsed
+        : safeParseJsonArray<{ name: string; quantity: number; unitCostXof: number }>(
+            existing.parts_used_json,
+          );
+    const nextPartsCost = computePartsCost(nextParts);
+    if (input.laborCostXof !== undefined || input.partsUsed !== undefined) {
+      patch.labor_cost_xof = nextLabor;
+      patch.parts_cost_xof = nextPartsCost;
+      patch.total_cost_xof = nextLabor + nextPartsCost;
+      if (input.partsUsed !== undefined) {
+        patch.parts_used_json = JSON.stringify(input.partsUsed);
+      }
+    }
+
+    if (input.blockRoom !== undefined) patch.block_room = input.blockRoom ? 1 : 0;
     if (input.status !== undefined) {
       patch.status = input.status;
-      if (input.status === 'RESOLVED') patch.resolved_at = now;
-      else patch.resolved_at = null;
+      if (input.status === 'IN_PROGRESS' && !existing.started_at) {
+        patch.started_at = now;
+      }
+      if (input.status === 'RESOLVED') {
+        patch.resolved_at = now;
+        if (input.releaseRoomStatus) {
+          patch.return_to_service_status = input.releaseRoomStatus;
+        }
+      } else {
+        patch.resolved_at = null;
+      }
     }
 
     await trx('hotel_maintenance_tickets').where({ id, restaurant_id: rid }).update(patch);
@@ -818,7 +938,8 @@ export async function updateMaintenanceTicket(
     const roomId = String(existing.room_id);
     if (input.status === 'RESOLVED') {
       const otherBlocking = await trx('hotel_maintenance_tickets')
-        .where({ restaurant_id: rid, room_id: roomId, block_room: true })
+        .where({ restaurant_id: rid, room_id: roomId })
+        .andWhere('block_room', '!=', 0)
         .whereNot({ id })
         .whereNot({ status: 'RESOLVED' })
         .first();
@@ -832,9 +953,14 @@ export async function updateMaintenanceTicket(
           });
       }
     } else if (input.blockRoom === true) {
-      await trx('hotel_rooms')
-        .where({ id: roomId, restaurant_id: rid })
-        .update({ status: 'MAINTENANCE', updated_at: now });
+      const activeStay = await trx('hotel_stays')
+        .where({ restaurant_id: rid, room_id: roomId, status: 'CHECKED_IN' })
+        .first();
+      if (!activeStay) {
+        await trx('hotel_rooms')
+          .where({ id: roomId, restaurant_id: rid })
+          .update({ status: 'MAINTENANCE', updated_at: now });
+      }
     }
 
     await recordAudit(trx, {
@@ -847,14 +973,128 @@ export async function updateMaintenanceTicket(
       targetId: id,
       details: `status=${input.status ?? String(existing.status)}`,
     });
+
+    return (await trx('hotel_maintenance_tickets as mt')
+      .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
+      .where({ 'mt.id': id, 'mt.restaurant_id': rid })
+      .select('mt.*', 'r.number as room_number')
+      .first()) as Record<string, unknown>;
   });
 
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'maintenance', id });
-  const row = (await getKnex()('hotel_maintenance_tickets as mt')
-    .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
-    .where({ 'mt.id': id, 'mt.restaurant_id': rid })
-    .select('mt.*', 'r.number as room_number')
-    .first()) as Record<string, unknown>;
+  return mapMaintenanceRow(row);
+}
+
+export async function validateMaintenanceReturnToService(
+  rid: string,
+  auth: AuthContext,
+  id: string,
+  input: {
+    releaseRoomStatus: 'DIRTY' | 'INSPECTION' | 'AVAILABLE';
+    resolutionNotes?: string;
+  },
+): Promise<HotelMaintenanceTicket> {
+  assertTenantId(rid);
+  const now = new Date().toISOString();
+
+  const row = await withTransaction(async (trx) => {
+    const existing = (await trx('hotel_maintenance_tickets')
+      .where({ id, restaurant_id: rid })
+      .first()) as Record<string, unknown> | undefined;
+    if (!existing) throw new AppError(404, 'Ticket de maintenance introuvable.');
+
+    const roomId = String(existing.room_id);
+    const otherBlocking = await trx('hotel_maintenance_tickets')
+      .where({ restaurant_id: rid, room_id: roomId })
+      .andWhere('block_room', '!=', 0)
+      .whereNot({ id })
+      .whereNot({ status: 'RESOLVED' })
+      .first();
+    if (otherBlocking) {
+      throw new AppError(
+        409,
+        `Impossible de remettre la chambre en service : un autre ticket bloquant est ouvert (${String(otherBlocking.title)}).`,
+      );
+    }
+
+    const activeStay = await trx('hotel_stays')
+      .where({ restaurant_id: rid, room_id: roomId, status: 'CHECKED_IN' })
+      .first();
+    if (activeStay && input.releaseRoomStatus === 'AVAILABLE') {
+      throw new AppError(409, 'Chambre occupée : effectuez d’abord le check-out.');
+    }
+
+    await trx('hotel_maintenance_tickets')
+      .where({ id, restaurant_id: rid })
+      .update({
+        status: 'RESOLVED',
+        resolved_at: existing.resolved_at || now,
+        resolution_notes:
+          input.resolutionNotes !== undefined
+            ? input.resolutionNotes.trim()
+            : String(existing.resolution_notes || ''),
+        validated_by_user_id: auth.userId,
+        validated_by_name: auth.fullName || auth.email || '',
+        validated_at: now,
+        return_to_service_status: input.releaseRoomStatus,
+        updated_at: now,
+      });
+
+    if (!activeStay) {
+      await trx('hotel_rooms')
+        .where({ id: roomId, restaurant_id: rid })
+        .update({
+          status: input.releaseRoomStatus,
+          housekeeping_note: `Remise en service validée (${input.releaseRoomStatus})`,
+          ...(input.releaseRoomStatus === 'AVAILABLE'
+            ? { last_cleaned_at: now, last_inspected_at: now, last_inspected_by: auth.fullName || auth.email || '' }
+            : {}),
+          updated_at: now,
+        });
+    }
+
+    const room = (await trx('hotel_rooms')
+      .where({ id: roomId, restaurant_id: rid })
+      .first()) as Record<string, unknown> | undefined;
+
+    if (await trx.schema.hasTable('hotel_ops_notifications')) {
+      await trx('hotel_ops_notifications').insert({
+        id: newId('hon'),
+        restaurant_id: rid,
+        event_type: 'MAINTENANCE_RESOLVED',
+        severity: 'SUCCESS',
+        title: `Remise en service Ch. ${String(room?.number || '')}`,
+        message: `Ticket "${String(existing.title)}" validé → ${input.releaseRoomStatus}`,
+        target_department: input.releaseRoomStatus === 'AVAILABLE' ? 'RECEPTION' : 'HOUSEKEEPING',
+        target_employee_id: null,
+        target_user_id: null,
+        entity_type: 'MAINTENANCE_TICKET',
+        entity_id: id,
+        is_read: 0,
+        read_at: null,
+        created_at: now,
+      });
+    }
+
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_MAINTENANCE_VALIDATED',
+      targetType: 'HOTEL_MAINTENANCE',
+      targetId: id,
+      details: `Remise en service → ${input.releaseRoomStatus}`,
+    });
+
+    return (await trx('hotel_maintenance_tickets as mt')
+      .leftJoin('hotel_rooms as r', 'r.id', 'mt.room_id')
+      .where({ 'mt.id': id, 'mt.restaurant_id': rid })
+      .select('mt.*', 'r.number as room_number')
+      .first()) as Record<string, unknown>;
+  });
+
+  broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'maintenance', id });
   return mapMaintenanceRow(row);
 }
 
@@ -864,19 +1104,20 @@ export async function deleteMaintenanceTicket(
   id: string,
 ): Promise<void> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_maintenance_tickets').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Ticket de maintenance introuvable.');
-  await kx('hotel_maintenance_tickets').where({ id, restaurant_id: rid }).del();
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_MAINTENANCE_DELETED',
-    targetType: 'HOTEL_MAINTENANCE',
-    targetId: id,
-    details: 'Ticket supprimé',
+  await withTransaction(async (trx) => {
+    const existing = await trx('hotel_maintenance_tickets').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Ticket de maintenance introuvable.');
+    await trx('hotel_maintenance_tickets').where({ id, restaurant_id: rid }).del();
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_MAINTENANCE_DELETED',
+      targetType: 'HOTEL_MAINTENANCE',
+      targetId: id,
+      details: 'Ticket supprimé',
+    });
   });
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'maintenance', id });
 }
@@ -905,35 +1146,39 @@ function mapInventoryItem(row: Record<string, unknown>): HotelInventoryItem {
 
 export async function listInventoryItems(rid: string): Promise<HotelInventoryItem[]> {
   assertTenantId(rid);
-  const rows = (await getKnex()('hotel_inventory_items')
-    .where({ restaurant_id: rid })
-    .orderBy('category', 'asc')
-    .orderBy('name', 'asc')) as Record<string, unknown>[];
-  return rows.map(mapInventoryItem);
+  return withTransaction(async (trx) => {
+    const rows = (await trx('hotel_inventory_items')
+      .where({ restaurant_id: rid })
+      .orderBy('category', 'asc')
+      .orderBy('name', 'asc')) as Record<string, unknown>[];
+    return rows.map(mapInventoryItem);
+  });
 }
 
 export async function listInventoryMovements(rid: string): Promise<HotelInventoryMovement[]> {
   assertTenantId(rid);
-  const rows = (await getKnex()('hotel_inventory_movements as m')
-    .leftJoin('hotel_inventory_items as i', 'i.id', 'm.item_id')
-    .leftJoin('hotel_rooms as r', 'r.id', 'm.room_id')
-    .where({ 'm.restaurant_id': rid })
-    .select('m.*', 'i.name as item_name', 'r.number as room_number')
-    .orderBy('m.created_at', 'desc')
-    .limit(100)) as Record<string, unknown>[];
-  return rows.map((row) => ({
-    id: String(row.id),
-    restaurantId: String(row.restaurant_id),
-    itemId: String(row.item_id),
-    itemName: row.item_name ? String(row.item_name) : undefined,
-    movementType: String(row.movement_type) as HotelInventoryMovementType,
-    quantityDelta: Math.round(Number(row.quantity_delta || 0)),
-    reason: String(row.reason || ''),
-    roomId: row.room_id ? String(row.room_id) : null,
-    roomNumber: row.room_number ? String(row.room_number) : null,
-    createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
-    createdAt: String(row.created_at || ''),
-  }));
+  return withTransaction(async (trx) => {
+    const rows = (await trx('hotel_inventory_movements as m')
+      .leftJoin('hotel_inventory_items as i', 'i.id', 'm.item_id')
+      .leftJoin('hotel_rooms as r', 'r.id', 'm.room_id')
+      .where({ 'm.restaurant_id': rid })
+      .select('m.*', 'i.name as item_name', 'r.number as room_number')
+      .orderBy('m.created_at', 'desc')
+      .limit(100)) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      id: String(row.id),
+      restaurantId: String(row.restaurant_id),
+      itemId: String(row.item_id),
+      itemName: row.item_name ? String(row.item_name) : undefined,
+      movementType: String(row.movement_type) as HotelInventoryMovementType,
+      quantityDelta: Math.round(Number(row.quantity_delta || 0)),
+      reason: String(row.reason || ''),
+      roomId: row.room_id ? String(row.room_id) : null,
+      roomNumber: row.room_number ? String(row.room_number) : null,
+      createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
+      createdAt: String(row.created_at || ''),
+    }));
+  });
 }
 
 export async function createInventoryItem(
@@ -942,7 +1187,6 @@ export async function createInventoryItem(
   input: Partial<HotelInventoryItem> & { name: string },
 ): Promise<HotelInventoryItem> {
   assertTenantId(rid);
-  const kx = getKnex();
   const id = newId('hiv');
   const now = new Date().toISOString();
   const row = {
@@ -957,16 +1201,18 @@ export async function createInventoryItem(
     notes: (input.notes || '').trim(),
     updated_at: now,
   };
-  await kx('hotel_inventory_items').insert(row);
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_INVENTORY_CREATED',
-    targetType: 'HOTEL_INVENTORY',
-    targetId: id,
-    details: `${row.name} (${row.quantity} ${row.unit})`,
+  await withTransaction(async (trx) => {
+    await trx('hotel_inventory_items').insert(row);
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_INVENTORY_CREATED',
+      targetType: 'HOTEL_INVENTORY',
+      targetId: id,
+      details: `${row.name} (${row.quantity} ${row.unit})`,
+    });
   });
   return mapInventoryItem(row);
 }
@@ -978,25 +1224,26 @@ export async function updateInventoryItem(
   input: Partial<HotelInventoryItem>,
 ): Promise<HotelInventoryItem> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_inventory_items').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Article introuvable.');
-  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
-  if (input.name !== undefined) patch.name = input.name.trim();
-  if (input.category !== undefined) patch.category = input.category;
-  if (input.unit !== undefined) patch.unit = input.unit.trim();
-  if (input.quantity !== undefined) patch.quantity = Math.max(0, Math.round(input.quantity));
-  if (input.minThreshold !== undefined) {
-    patch.min_threshold = Math.max(0, Math.round(input.minThreshold));
-  }
-  if (input.unitCostXof !== undefined) {
-    patch.unit_cost_xof = Math.max(0, Math.round(input.unitCostXof));
-  }
-  if (input.notes !== undefined) patch.notes = input.notes.trim();
-  await kx('hotel_inventory_items').where({ id, restaurant_id: rid }).update(patch);
-  const updated = (await kx('hotel_inventory_items')
-    .where({ id, restaurant_id: rid })
-    .first()) as Record<string, unknown>;
+  const updated = await withTransaction(async (trx) => {
+    const existing = await trx('hotel_inventory_items').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Article introuvable.');
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    if (input.name !== undefined) patch.name = input.name.trim();
+    if (input.category !== undefined) patch.category = input.category;
+    if (input.unit !== undefined) patch.unit = input.unit.trim();
+    if (input.quantity !== undefined) patch.quantity = Math.max(0, Math.round(input.quantity));
+    if (input.minThreshold !== undefined) {
+      patch.min_threshold = Math.max(0, Math.round(input.minThreshold));
+    }
+    if (input.unitCostXof !== undefined) {
+      patch.unit_cost_xof = Math.max(0, Math.round(input.unitCostXof));
+    }
+    if (input.notes !== undefined) patch.notes = input.notes.trim();
+    await trx('hotel_inventory_items').where({ id, restaurant_id: rid }).update(patch);
+    return (await trx('hotel_inventory_items')
+      .where({ id, restaurant_id: rid })
+      .first()) as Record<string, unknown>;
+  });
   return mapInventoryItem(updated);
 }
 
@@ -1006,19 +1253,20 @@ export async function deleteInventoryItem(
   id: string,
 ): Promise<void> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_inventory_items').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Article introuvable.');
-  await kx('hotel_inventory_items').where({ id, restaurant_id: rid }).del();
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_INVENTORY_DELETED',
-    targetType: 'HOTEL_INVENTORY',
-    targetId: id,
-    details: 'Article stock hôtel supprimé',
+  await withTransaction(async (trx) => {
+    const existing = await trx('hotel_inventory_items').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Article introuvable.');
+    await trx('hotel_inventory_items').where({ id, restaurant_id: rid }).del();
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_INVENTORY_DELETED',
+      targetType: 'HOTEL_INVENTORY',
+      targetId: id,
+      details: 'Article stock hôtel supprimé',
+    });
   });
 }
 
@@ -1111,16 +1359,18 @@ export async function listServiceRequests(
   status?: HotelServiceRequestStatus,
 ): Promise<HotelServiceRequest[]> {
   assertTenantId(rid);
-  let query = getKnex()('hotel_service_requests as sr')
-    .leftJoin('hotel_rooms as r', 'r.id', 'sr.room_id')
-    .leftJoin('hotel_stays as s', 's.id', 'sr.stay_id')
-    .where({ 'sr.restaurant_id': rid })
-    .select('sr.*', 'r.number as room_number', 's.guest_name as guest_name')
-    .orderBy('sr.created_at', 'desc')
-    .limit(100);
-  if (status) query = query.andWhere('sr.status', status);
-  const rows = (await query) as Record<string, unknown>[];
-  return rows.map(mapServiceRequestRow);
+  return withTransaction(async (trx) => {
+    let query = trx('hotel_service_requests as sr')
+      .leftJoin('hotel_rooms as r', 'r.id', 'sr.room_id')
+      .leftJoin('hotel_stays as s', 's.id', 'sr.stay_id')
+      .where({ 'sr.restaurant_id': rid })
+      .select('sr.*', 'r.number as room_number', 's.guest_name as guest_name')
+      .orderBy('sr.created_at', 'desc')
+      .limit(100);
+    if (status) query = query.andWhere('sr.status', status);
+    const rows = (await query) as Record<string, unknown>[];
+    return rows.map(mapServiceRequestRow);
+  });
 }
 
 export async function createServiceRequest(
@@ -1134,43 +1384,44 @@ export async function createServiceRequest(
   },
 ): Promise<HotelServiceRequest> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const room = (await kx('hotel_rooms')
-    .where({ restaurant_id: rid })
-    .andWhere((qb) => {
-      if (input.roomId) qb.where({ id: input.roomId });
-      else if (input.roomNumber) qb.where({ number: input.roomNumber });
-      else qb.whereRaw('1 = 0');
-    })
-    .first()) as Record<string, unknown> | undefined;
-  if (!room) throw new AppError(404, 'Chambre introuvable.');
-
-  const activeStay = (await kx('hotel_stays')
-    .where({ restaurant_id: rid, room_id: String(room.id), status: 'CHECKED_IN' })
-    .first()) as Record<string, unknown> | undefined;
-
   const id = newId('hsr');
   const now = new Date().toISOString();
   const cleanMessage = (input.message || '').trim();
-  await kx('hotel_service_requests').insert({
-    id,
-    restaurant_id: rid,
-    room_id: String(room.id),
-    stay_id: activeStay ? String(activeStay.id) : null,
-    request_type: input.requestType,
-    message: cleanMessage,
-    wake_up_time: input.wakeUpTime || null,
-    status: 'PENDING',
-    created_at: now,
-    updated_at: now,
-  });
+  const row = await withTransaction(async (trx) => {
+    const room = (await trx('hotel_rooms')
+      .where({ restaurant_id: rid })
+      .andWhere((qb) => {
+        if (input.roomId) qb.where({ id: input.roomId });
+        else if (input.roomNumber) qb.where({ number: input.roomNumber });
+        else qb.whereRaw('1 = 0');
+      })
+      .first()) as Record<string, unknown> | undefined;
+    if (!room) throw new AppError(404, 'Chambre introuvable.');
 
-  const row = (await kx('hotel_service_requests as sr')
-    .leftJoin('hotel_rooms as r', 'r.id', 'sr.room_id')
-    .leftJoin('hotel_stays as s', 's.id', 'sr.stay_id')
-    .where({ 'sr.id': id, 'sr.restaurant_id': rid })
-    .select('sr.*', 'r.number as room_number', 's.guest_name as guest_name')
-    .first()) as Record<string, unknown>;
+    const activeStay = (await trx('hotel_stays')
+      .where({ restaurant_id: rid, room_id: String(room.id), status: 'CHECKED_IN' })
+      .first()) as Record<string, unknown> | undefined;
+
+    await trx('hotel_service_requests').insert({
+      id,
+      restaurant_id: rid,
+      room_id: String(room.id),
+      stay_id: activeStay ? String(activeStay.id) : null,
+      request_type: input.requestType,
+      message: cleanMessage,
+      wake_up_time: input.wakeUpTime || null,
+      status: 'PENDING',
+      created_at: now,
+      updated_at: now,
+    });
+
+    return (await trx('hotel_service_requests as sr')
+      .leftJoin('hotel_rooms as r', 'r.id', 'sr.room_id')
+      .leftJoin('hotel_stays as s', 's.id', 'sr.stay_id')
+      .where({ 'sr.id': id, 'sr.restaurant_id': rid })
+      .select('sr.*', 'r.number as room_number', 's.guest_name as guest_name')
+      .first()) as Record<string, unknown>;
+  });
   const mappedRequest = mapServiceRequestRow(row);
 
   const typeLabel =
@@ -1218,29 +1469,30 @@ export async function updateServiceRequestStatus(
   status: HotelServiceRequestStatus,
 ): Promise<HotelServiceRequest> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_service_requests').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Demande introuvable.');
-  await kx('hotel_service_requests')
-    .where({ id, restaurant_id: rid })
-    .update({ status, updated_at: new Date().toISOString() });
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_SERVICE_REQUEST_UPDATED',
-    targetType: 'HOTEL_SERVICE_REQUEST',
-    targetId: id,
-    details: `status=${status}`,
+  const row = await withTransaction(async (trx) => {
+    const existing = await trx('hotel_service_requests').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Demande introuvable.');
+    await trx('hotel_service_requests')
+      .where({ id, restaurant_id: rid })
+      .update({ status, updated_at: new Date().toISOString() });
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_SERVICE_REQUEST_UPDATED',
+      targetType: 'HOTEL_SERVICE_REQUEST',
+      targetId: id,
+      details: `status=${status}`,
+    });
+    return (await trx('hotel_service_requests as sr')
+      .leftJoin('hotel_rooms as r', 'r.id', 'sr.room_id')
+      .leftJoin('hotel_stays as s', 's.id', 'sr.stay_id')
+      .where({ 'sr.id': id, 'sr.restaurant_id': rid })
+      .select('sr.*', 'r.number as room_number', 's.guest_name as guest_name')
+      .first()) as Record<string, unknown>;
   });
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'service_request', id });
-  const row = (await kx('hotel_service_requests as sr')
-    .leftJoin('hotel_rooms as r', 'r.id', 'sr.room_id')
-    .leftJoin('hotel_stays as s', 's.id', 'sr.stay_id')
-    .where({ 'sr.id': id, 'sr.restaurant_id': rid })
-    .select('sr.*', 'r.number as room_number', 's.guest_name as guest_name')
-    .first()) as Record<string, unknown>;
   return mapServiceRequestRow(row);
 }
 
@@ -1266,12 +1518,14 @@ function mapIcalRow(row: Record<string, unknown>): HotelIcalFeed {
 
 export async function listIcalFeeds(rid: string): Promise<HotelIcalFeed[]> {
   assertTenantId(rid);
-  const rows = (await getKnex()('hotel_ical_feeds as f')
-    .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
-    .where({ 'f.restaurant_id': rid })
-    .select('f.*', 'r.number as room_number')
-    .orderBy('f.created_at', 'desc')) as Record<string, unknown>[];
-  return rows.map(mapIcalRow);
+  return withTransaction(async (trx) => {
+    const rows = (await trx('hotel_ical_feeds as f')
+      .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
+      .where({ 'f.restaurant_id': rid })
+      .select('f.*', 'r.number as room_number')
+      .orderBy('f.created_at', 'desc')) as Record<string, unknown>[];
+    return rows.map(mapIcalRow);
+  });
 }
 
 export async function createIcalFeed(
@@ -1284,57 +1538,59 @@ export async function createIcalFeed(
   if (cleanUrl && !isSafeExternalUrl(cleanUrl)) {
     throw new AppError(400, 'URL iCal invalide ou non autorisée.');
   }
-  const kx = getKnex();
-  const room = await kx('hotel_rooms').where({ id: input.roomId, restaurant_id: rid }).first();
-  if (!room) throw new AppError(404, 'Chambre introuvable.');
   const id = newId('hic');
   const exportToken = crypto.randomBytes(18).toString('hex');
   const now = new Date().toISOString();
-  await kx('hotel_ical_feeds').insert({
-    id,
-    restaurant_id: rid,
-    room_id: input.roomId,
-    provider: input.provider,
-    feed_url: cleanUrl,
-    export_token: exportToken,
-    last_synced_at: null,
-    last_sync_status: 'En attente de synchronisation',
-    created_at: now,
-    updated_at: now,
+  const row = await withTransaction(async (trx) => {
+    const room = await trx('hotel_rooms').where({ id: input.roomId, restaurant_id: rid }).first();
+    if (!room) throw new AppError(404, 'Chambre introuvable.');
+    await trx('hotel_ical_feeds').insert({
+      id,
+      restaurant_id: rid,
+      room_id: input.roomId,
+      provider: input.provider,
+      feed_url: cleanUrl,
+      export_token: exportToken,
+      last_synced_at: null,
+      last_sync_status: 'En attente de synchronisation',
+      created_at: now,
+      updated_at: now,
+    });
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_ICAL_FEED_CREATED',
+      targetType: 'HOTEL_ICAL_FEED',
+      targetId: id,
+      details: `${input.provider} (${String((room as Record<string, unknown>).number)})`,
+    });
+    return (await trx('hotel_ical_feeds as f')
+      .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
+      .where({ 'f.id': id, 'f.restaurant_id': rid })
+      .select('f.*', 'r.number as room_number')
+      .first()) as Record<string, unknown>;
   });
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_ICAL_FEED_CREATED',
-    targetType: 'HOTEL_ICAL_FEED',
-    targetId: id,
-    details: `${input.provider} (${String((room as Record<string, unknown>).number)})`,
-  });
-  const row = (await kx('hotel_ical_feeds as f')
-    .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
-    .where({ 'f.id': id, 'f.restaurant_id': rid })
-    .select('f.*', 'r.number as room_number')
-    .first()) as Record<string, unknown>;
   return mapIcalRow(row);
 }
 
 export async function deleteIcalFeed(rid: string, auth: AuthContext, id: string): Promise<void> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const existing = await kx('hotel_ical_feeds').where({ id, restaurant_id: rid }).first();
-  if (!existing) throw new AppError(404, 'Flux iCal introuvable.');
-  await kx('hotel_ical_feeds').where({ id, restaurant_id: rid }).del();
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_ICAL_FEED_DELETED',
-    targetType: 'HOTEL_ICAL_FEED',
-    targetId: id,
-    details: 'Flux iCal supprimé',
+  await withTransaction(async (trx) => {
+    const existing = await trx('hotel_ical_feeds').where({ id, restaurant_id: rid }).first();
+    if (!existing) throw new AppError(404, 'Flux iCal introuvable.');
+    await trx('hotel_ical_feeds').where({ id, restaurant_id: rid }).del();
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_ICAL_FEED_DELETED',
+      targetType: 'HOTEL_ICAL_FEED',
+      targetId: id,
+      details: 'Flux iCal supprimé',
+    });
   });
 }
 
@@ -1350,11 +1606,15 @@ export async function syncIcalFeed(
   id: string,
 ): Promise<{ imported: number; skipped: number; feed: HotelIcalFeed }> {
   assertTenantId(rid);
-  const kx = getKnex();
-  const feedRow = (await kx('hotel_ical_feeds').where({ id, restaurant_id: rid }).first()) as
-    | Record<string, unknown>
-    | undefined;
-  if (!feedRow) throw new AppError(404, 'Flux iCal introuvable.');
+  // Phase 1: short read transaction for feed metadata
+  const feedRow = await withTransaction(async (trx) => {
+    const row = (await trx('hotel_ical_feeds').where({ id, restaurant_id: rid }).first()) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) throw new AppError(404, 'Flux iCal introuvable.');
+    return row;
+  });
+
   const feedUrl = String(feedRow.feed_url || '').trim();
   if (!feedUrl) {
     throw new AppError(400, 'Aucune URL d’import configurée sur ce flux (export uniquement).');
@@ -1363,6 +1623,7 @@ export async function syncIcalFeed(
     throw new AppError(400, 'URL iCal externe non autorisée.');
   }
 
+  // Phase 2: external HTTP fetch strictly outside database transaction
   let icsText = '';
   try {
     const controller = new AbortController();
@@ -1373,143 +1634,171 @@ export async function syncIcalFeed(
     icsText = await resp.text();
   } catch (err) {
     const msg = `Échec import : ${err instanceof Error ? err.message : 'réseau indisponible'}`;
-    await kx('hotel_ical_feeds')
-      .where({ id, restaurant_id: rid })
-      .update({
-        last_synced_at: new Date().toISOString(),
-        last_sync_status: msg,
-        updated_at: new Date().toISOString(),
-      });
+    await withTransaction(async (trx) => {
+      await trx('hotel_ical_feeds')
+        .where({ id, restaurant_id: rid })
+        .update({
+          last_synced_at: new Date().toISOString(),
+          last_sync_status: msg,
+          updated_at: new Date().toISOString(),
+        });
+    });
     throw new AppError(502, msg);
   }
 
+  // Phase 3: write transaction with overlap/block guard & certified pricing
   const events = icsText.split('BEGIN:VEVENT').slice(1);
-  let imported = 0;
-  let skipped = 0;
-  const roomId = String(feedRow.room_id);
-  const room = (await kx('hotel_rooms as r')
-    .leftJoin('hotel_room_types as rt', 'rt.id', 'r.room_type_id')
-    .where({ 'r.id': roomId, 'r.restaurant_id': rid })
-    .select('r.*', 'rt.base_rate_xof')
-    .first()) as Record<string, unknown> | undefined;
-  if (!room) throw new AppError(404, 'Chambre liée introuvable.');
+  const { imported, skipped, updated } = await withTransaction(async (trx) => {
+    let imp = 0;
+    let skip = 0;
+    const roomId = String(feedRow.room_id);
+    const room = (await trx('hotel_rooms as r')
+      .leftJoin('hotel_room_types as rt', 'rt.id', 'r.room_type_id')
+      .where({ 'r.id': roomId, 'r.restaurant_id': rid })
+      .select('r.*', 'rt.base_rate_xof')
+      .first()) as Record<string, unknown> | undefined;
+    if (!room) throw new AppError(404, 'Chambre liée introuvable.');
 
-  for (const chunk of events) {
-    const body = chunk.split('END:VEVENT')[0] || '';
-    const uid = (body.match(/^UID[^:]*:(.+)$/m)?.[1] || '').trim();
-    const dtStartRaw = (body.match(/^DTSTART[^:]*:(.+)$/m)?.[1] || '').trim();
-    const dtEndRaw = (body.match(/^DTEND[^:]*:(.+)$/m)?.[1] || '').trim();
-    const summary = (body.match(/^SUMMARY[^:]*:(.+)$/m)?.[1] || 'Réservation OTA').trim();
-    const checkIn = parseIcalDate(dtStartRaw);
-    const checkOut = parseIcalDate(dtEndRaw);
-    if (!checkIn || !checkOut || checkOut <= checkIn) {
-      skipped += 1;
-      continue;
-    }
-    if (uid) {
-      const dup = await kx('hotel_stays')
-        .where({ restaurant_id: rid, external_uid: uid })
-        .first();
-      if (dup) {
-        skipped += 1;
+    for (const chunk of events) {
+      const body = chunk.split('END:VEVENT')[0] || '';
+      const uid = (body.match(/^UID[^:]*:(.+)$/m)?.[1] || '').trim();
+      const dtStartRaw = (body.match(/^DTSTART[^:]*:(.+)$/m)?.[1] || '').trim();
+      const dtEndRaw = (body.match(/^DTEND[^:]*:(.+)$/m)?.[1] || '').trim();
+      const summary = (body.match(/^SUMMARY[^:]*:(.+)$/m)?.[1] || 'Réservation OTA').trim();
+      const checkIn = parseIcalDate(dtStartRaw);
+      const checkOut = parseIcalDate(dtEndRaw);
+      if (!checkIn || !checkOut || checkOut <= checkIn) {
+        skip += 1;
         continue;
       }
-    }
-    const overlap = await kx('hotel_stays')
-      .where({ restaurant_id: rid, room_id: roomId })
-      .whereIn('status', ['RESERVED', 'CHECKED_IN'])
-      .andWhere('check_in_date', '<', checkOut)
-      .andWhere('check_out_date', '>', checkIn)
-      .first();
-    if (overlap) {
-      skipped += 1;
-      continue;
-    }
-    const nights = computeHotelNights(checkIn, checkOut);
-    const rate = Math.round(Number(room.base_rate_xof || 0));
-    const stayId = newId('hst');
-    const now = new Date().toISOString();
-    await kx('hotel_stays').insert({
-      id: stayId,
-      restaurant_id: rid,
-      room_id: roomId,
-      room_type_id: String(room.room_type_id),
-      reference: `OTA-${Date.now().toString(36).toUpperCase()}-${imported + 1}`,
-      guest_name: `${summary} (${String(feedRow.provider)})`.slice(0, 160),
-      guest_phone: '',
-      guest_email: '',
-      guest_id_type: '',
-      guest_id_number: '',
-      adults: 1,
-      children: 0,
-      check_in_date: checkIn,
-      check_out_date: checkOut,
-      actual_check_in_at: null,
-      actual_check_out_at: null,
-      nightly_rate_xof: rate,
-      nights_count: nights,
-      status: 'RESERVED',
-      source: 'ICAL',
-      board_plan: 'RO',
-      external_uid: uid,
-      notes: `Importé via iCal (${String(feedRow.provider)})`,
-      total_charges_xof: rate * nights,
-      total_paid_xof: 0,
-      created_by_user_id: auth.userId,
-      created_at: now,
-      updated_at: now,
-    });
-    imported += 1;
-  }
+      if (uid) {
+        const dup = await trx('hotel_stays')
+          .where({ restaurant_id: rid, external_uid: uid })
+          .first();
+        if (dup) {
+          skip += 1;
+          continue;
+        }
+      }
+      try {
+        await assertNoRoomOverlapOrBlock(trx, rid, {
+          roomId,
+          checkInDate: checkIn,
+          checkOutDate: checkOut,
+        });
+      } catch {
+        skip += 1;
+        continue;
+      }
 
-  const now = new Date().toISOString();
-  const statusMsg = `${imported} importée(s), ${skipped} ignorée(s)`;
-  await kx('hotel_ical_feeds')
-    .where({ id, restaurant_id: rid })
-    .update({ last_synced_at: now, last_sync_status: statusMsg, updated_at: now });
+      const quote = await computeStayPriceQuoteInTrx(
+        trx,
+        rid,
+        {
+          roomTypeId: String(room.room_type_id),
+          checkInDate: checkIn,
+          checkOutDate: checkOut,
+        },
+        { enforceOverrideRbac: false },
+      );
+
+      const stayId = newId('hst');
+      const now = new Date().toISOString();
+      await trx('hotel_stays').insert({
+        id: stayId,
+        restaurant_id: rid,
+        room_id: roomId,
+        room_type_id: String(room.room_type_id),
+        reference: `OTA-${Date.now().toString(36).toUpperCase()}-${imp + 1}`,
+        guest_name: `${summary} (${String(feedRow.provider)})`.slice(0, 160),
+        guest_phone: '',
+        guest_email: '',
+        guest_id_type: '',
+        guest_id_number: '',
+        adults: 1,
+        children: 0,
+        check_in_date: checkIn,
+        check_out_date: checkOut,
+        actual_check_in_at: null,
+        actual_check_out_at: null,
+        ...buildPricingColumnValues(quote),
+        status: 'RESERVED',
+        source: 'ICAL',
+        board_plan: 'RO',
+        external_uid: uid,
+        notes: `Importé via iCal (${String(feedRow.provider)})`,
+        total_charges_xof: quote.grandTotalXof,
+        total_paid_xof: 0,
+        created_by_user_id: auth.userId,
+        created_at: now,
+        updated_at: now,
+      });
+      await syncStayPricingFolioLines(
+        trx,
+        rid,
+        stayId,
+        quote,
+        String(room.number || ''),
+        auth.userId,
+        now,
+      );
+      imp += 1;
+    }
+
+    const now = new Date().toISOString();
+    const statusMsg = `${imp} importée(s), ${skip} ignorée(s)`;
+    await trx('hotel_ical_feeds')
+      .where({ id, restaurant_id: rid })
+      .update({ last_synced_at: now, last_sync_status: statusMsg, updated_at: now });
+
+    const updatedFeed = (await trx('hotel_ical_feeds as f')
+      .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
+      .where({ 'f.id': id, 'f.restaurant_id': rid })
+      .select('f.*', 'r.number as room_number')
+      .first()) as Record<string, unknown>;
+    return { imported: imp, skipped: skip, updated: updatedFeed };
+  });
 
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'ical', id });
-  const updated = (await kx('hotel_ical_feeds as f')
-    .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
-    .where({ 'f.id': id, 'f.restaurant_id': rid })
-    .select('f.*', 'r.number as room_number')
-    .first()) as Record<string, unknown>;
   return { imported, skipped, feed: mapIcalRow(updated) };
 }
 
 export async function buildIcsByExportToken(exportToken: string): Promise<string | null> {
-  const kx = getKnex();
-  const feed = (await kx('hotel_ical_feeds as f')
-    .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
-    .where({ 'f.export_token': exportToken })
-    .select('f.*', 'r.number as room_number')
-    .first()) as Record<string, unknown> | undefined;
-  if (!feed) return null;
+  return runWithBypassRls(async () =>
+    withTransaction(async (trx) => {
+      const feed = (await trx('hotel_ical_feeds as f')
+        .leftJoin('hotel_rooms as r', 'r.id', 'f.room_id')
+        .where({ 'f.export_token': exportToken })
+        .select('f.*', 'r.number as room_number')
+        .first()) as Record<string, unknown> | undefined;
+      if (!feed) return null;
 
-  const stays = (await kx('hotel_stays')
-    .where({ restaurant_id: String(feed.restaurant_id), room_id: String(feed.room_id) })
-    .whereIn('status', ['RESERVED', 'CHECKED_IN'])) as Record<string, unknown>[];
+      const stays = (await trx('hotel_stays')
+        .where({ restaurant_id: String(feed.restaurant_id), room_id: String(feed.room_id) })
+        .whereIn('status', ['RESERVED', 'CHECKED_IN'])) as Record<string, unknown>[];
 
-  const lines = [
-    'BEGIN:VCALENDAR',
-    'VERSION:2.0',
-    'PRODID:-//RestoMAX Hotel PMS//FR',
-    `X-WR-CALNAME:Chambre ${String(feed.room_number || '')}`,
-  ];
-  for (const s of stays) {
-    const start = String(s.check_in_date).replace(/-/g, '');
-    const end = String(s.check_out_date).replace(/-/g, '');
-    lines.push(
-      'BEGIN:VEVENT',
-      `UID:${String(s.id)}@restomax-hotel`,
-      `DTSTART;VALUE=DATE:${start}`,
-      `DTEND;VALUE=DATE:${end}`,
-      `SUMMARY:Réservé — ${String(s.reference)}`,
-      'END:VEVENT',
-    );
-  }
-  lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
+      const lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//RestoMAX Hotel PMS//FR',
+        `X-WR-CALNAME:Chambre ${String(feed.room_number || '')}`,
+      ];
+      for (const s of stays) {
+        const start = String(s.check_in_date).replace(/-/g, '');
+        const end = String(s.check_out_date).replace(/-/g, '');
+        lines.push(
+          'BEGIN:VEVENT',
+          `UID:${String(s.id)}@restomax-hotel`,
+          `DTSTART;VALUE=DATE:${start}`,
+          `DTEND;VALUE=DATE:${end}`,
+          `SUMMARY:Réservé — ${String(s.reference)}`,
+          'END:VEVENT',
+        );
+      }
+      lines.push('END:VCALENDAR');
+      return lines.join('\r\n');
+    }),
+  );
 }
 
 // =========================================================================
@@ -1536,11 +1825,13 @@ function mapNightAuditRow(row: Record<string, unknown>): HotelNightAudit {
 
 export async function listNightAudits(rid: string): Promise<HotelNightAudit[]> {
   assertTenantId(rid);
-  const rows = (await getKnex()('hotel_night_audits')
-    .where({ restaurant_id: rid })
-    .orderBy('audit_date', 'desc')
-    .limit(60)) as Record<string, unknown>[];
-  return rows.map(mapNightAuditRow);
+  return withTransaction(async (trx) => {
+    const rows = (await trx('hotel_night_audits')
+      .where({ restaurant_id: rid })
+      .orderBy('audit_date', 'desc')
+      .limit(60)) as Record<string, unknown>[];
+    return rows.map(mapNightAuditRow);
+  });
 }
 
 export async function runNightAudit(
@@ -1562,13 +1853,29 @@ export async function runNightAudit(
       for (const s of overdue) {
         await trx('hotel_stays')
           .where({ id: String(s.id), restaurant_id: rid })
-          .update({ status: 'NO_SHOW', updated_at: now });
+          .update({
+            status: 'NO_SHOW',
+            cancellation_reason: 'No-show constaté lors de la clôture de nuit',
+            cancelled_at: now,
+            cancelled_by_user_id: auth.userId,
+            updated_at: now,
+          });
+        await recordAudit(trx, {
+          actorUserId: auth.userId,
+          actorEmail: auth.email,
+          actorRole: auth.role,
+          restaurantId: rid,
+          action: 'HOTEL_STAY_NO_SHOW',
+          targetType: 'HOTEL_STAY',
+          targetId: String(s.id),
+          details: `Clôture de nuit ${auditDate}`,
+        });
         noShowsMarked += 1;
       }
     }
 
     const activeRooms = (await trx('hotel_rooms')
-      .where({ restaurant_id: rid, active: true })
+      .where({ restaurant_id: rid, active: 1 })
       .whereNot({ status: 'MAINTENANCE' })) as Record<string, unknown>[];
     const checkedInStays = (await trx('hotel_stays')
       .where({ restaurant_id: rid, status: 'CHECKED_IN' })) as Record<string, unknown>[];
@@ -1577,10 +1884,12 @@ export async function runNightAudit(
     const totalCount = activeRooms.length;
     const occRate =
       totalCount > 0 ? Math.round((occupiedCount / totalCount) * 1000) / 10 : 0;
-    const nightRevenue = checkedInStays.reduce(
-      (sum, s) => sum + Math.round(Number(s.nightly_rate_xof || 0)),
-      0,
-    );
+    const nightRevenue = checkedInStays.reduce((sum, s) => {
+      const roomTotal = Number(s.room_total_xof || 0);
+      const nights = Math.max(1, Number(s.nights_count || 1));
+      const perNight = roomTotal > 0 ? roundXof(roomTotal / nights) : roundXof(Number(s.nightly_rate_xof || 0));
+      return sum + perNight;
+    }, 0);
 
     const openBalances = (await trx('hotel_stays')
       .where({ restaurant_id: rid })
@@ -1664,13 +1973,15 @@ function mapMessageRow(row: Record<string, unknown>): HotelMessageLog {
 
 export async function listHotelMessages(rid: string, stayId?: string): Promise<HotelMessageLog[]> {
   assertTenantId(rid);
-  let query = getKnex()('hotel_messages')
-    .where({ restaurant_id: rid })
-    .orderBy('created_at', 'desc')
-    .limit(100);
-  if (stayId) query = query.andWhere('stay_id', stayId);
-  const rows = (await query) as Record<string, unknown>[];
-  return rows.map(mapMessageRow);
+  return withTransaction(async (trx) => {
+    let query = trx('hotel_messages')
+      .where({ restaurant_id: rid })
+      .orderBy('created_at', 'desc')
+      .limit(100);
+    if (stayId) query = query.andWhere('stay_id', stayId);
+    const rows = (await query) as Record<string, unknown>[];
+    return rows.map(mapMessageRow);
+  });
 }
 
 export async function sendHotelMessage(
@@ -1686,7 +1997,6 @@ export async function sendHotelMessage(
   },
 ): Promise<HotelMessageLog> {
   assertTenantId(rid);
-  const kx = getKnex();
   const id = newId('hmg');
   const now = new Date().toISOString();
   const row = {
@@ -1701,16 +2011,24 @@ export async function sendHotelMessage(
     status: 'LOGGED',
     created_at: now,
   };
-  await kx('hotel_messages').insert(row);
-  await recordAudit(kx, {
-    actorUserId: auth.userId,
-    actorEmail: auth.email,
-    actorRole: auth.role,
-    restaurantId: rid,
-    action: 'HOTEL_MESSAGE_LOGGED',
-    targetType: 'HOTEL_MESSAGE',
-    targetId: id,
-    details: `${input.channel} -> ${row.recipient}`,
+  await withTransaction(async (trx) => {
+    if (row.stay_id) {
+      const stay = await trx('hotel_stays')
+        .where({ id: row.stay_id, restaurant_id: rid })
+        .first();
+      if (!stay) throw new AppError(404, 'Séjour introuvable pour cet établissement.');
+    }
+    await trx('hotel_messages').insert(row);
+    await recordAudit(trx, {
+      actorUserId: auth.userId,
+      actorEmail: auth.email,
+      actorRole: auth.role,
+      restaurantId: rid,
+      action: 'HOTEL_MESSAGE_LOGGED',
+      targetType: 'HOTEL_MESSAGE',
+      targetId: id,
+      details: `${input.channel} -> ${row.recipient}`,
+    });
   });
   return mapMessageRow(row);
 }
@@ -1722,9 +2040,24 @@ export async function sendHotelMessage(
 export async function exportPoliceRegisterCsv(
   rid: string,
   filters: { from?: string; to?: string },
+  auth?: AuthContext,
 ): Promise<{ filename: string; content: string }> {
   assertTenantId(rid);
   const stays = await listStays(rid, filters);
+  if (auth) {
+    await withTransaction(async (trx) => {
+      await recordAudit(trx, {
+        actorUserId: auth.userId,
+        actorEmail: auth.email,
+        actorRole: auth.role,
+        restaurantId: rid,
+        action: 'HOTEL_POLICE_REGISTER_EXPORTED',
+        targetType: 'HOTEL_POLICE_REGISTER',
+        targetId: rid,
+        details: `${stays.length} fiche(s) exportée(s) (${filters.from || 'début'} → ${filters.to || 'fin'})`,
+      });
+    });
+  }
   const headers = [
     'Référence',
     'Chambre',
@@ -1786,6 +2119,13 @@ const HOTEL_SERVICE_LABELS: Record<string, string> = {
   OTHER: 'Prestation Restaurant',
 };
 
+function isCityTaxFolioItem(item: { category: string; description?: string }): boolean {
+  return (
+    item.category === 'CITY_TAX' ||
+    String(item.description || '').startsWith(CITY_TAX_LINE_PREFIX)
+  );
+}
+
 export async function getStayInvoicePayload(rid: string, stayId: string) {
   assertTenantId(rid);
   const [stay, settings] = await Promise.all([
@@ -1793,17 +2133,39 @@ export async function getStayInvoicePayload(rid: string, stayId: string) {
     getHotelSettings(rid),
   ]);
   const allItems = stay.folioItems || [];
+  const cityTaxItems = allItems.filter(isCityTaxFolioItem);
   const restaurantItems = allItems.filter(isRestaurantFolioItem);
-  const hotelItems = allItems.filter((item) => !isRestaurantFolioItem(item));
-  const hotelSubtotalXof = hotelItems.reduce((sum, i) => sum + Number(i.totalXof || 0), 0);
-  const restaurantSubtotalXof = restaurantItems.reduce((sum, i) => sum + Number(i.totalXof || 0), 0);
+  const hotelItems = allItems.filter(
+    (item) => !isRestaurantFolioItem(item) && !isCityTaxFolioItem(item),
+  );
+  const hotelSubtotalXof = hotelItems.reduce((sum, i) => sum + roundXof(Number(i.totalXof || 0)), 0);
+  const restaurantSubtotalXof = restaurantItems.reduce(
+    (sum, i) => sum + roundXof(Number(i.totalXof || 0)),
+    0,
+  );
+  const folioCityTaxXof = cityTaxItems.reduce(
+    (sum, i) => sum + roundXof(Number(i.totalXof || 0)),
+    0,
+  );
 
-  const subtotal = stay.totalChargesXof;
-  const cityTaxTotal = Math.round(settings.cityTaxPerNightXof * stay.nightsCount);
-  const vatRate = settings.vatRatePercent;
-  const htAmount = vatRate > 0 ? Math.round(subtotal / (1 + vatRate / 100)) : subtotal;
-  const vatAmount = Math.max(0, subtotal - htAmount);
-  const grandTotal = subtotal + cityTaxTotal;
+  // Certified taxable base strictly excludes CITY_TAX folio lines (no double-counting!)
+  const taxableSubtotalXof = hotelSubtotalXof + restaurantSubtotalXof;
+  const cityTaxTotal =
+    folioCityTaxXof > 0
+      ? folioCityTaxXof
+      : Number(stay.cityTaxTotalXof || 0) > 0
+        ? roundXof(Number(stay.cityTaxTotalXof))
+        : roundXof(settings.cityTaxPerNightXof * stay.nightsCount);
+
+  const vatRate =
+    stay.vatRatePercent !== undefined && Number.isFinite(stay.vatRatePercent)
+      ? Math.max(0, Number(stay.vatRatePercent))
+      : settings.vatRatePercent;
+  const htAmount =
+    vatRate > 0 ? roundXof(taxableSubtotalXof / (1 + vatRate / 100)) : taxableSubtotalXof;
+  const vatAmount = Math.max(0, taxableSubtotalXof - htAmount);
+  const grandTotal = taxableSubtotalXof + cityTaxTotal;
+
   return {
     invoiceNumber: `${settings.invoicePrefix}-${stay.reference}`,
     issuedAt: new Date().toISOString(),
@@ -1811,8 +2173,13 @@ export async function getStayInvoicePayload(rid: string, stayId: string) {
     stay,
     hotelItems,
     restaurantItems,
+    cityTaxItems,
     hotelSubtotalXof,
     restaurantSubtotalXof,
+    baseSubtotalXof: roundXof(Number(stay.baseSubtotalXof || 0)),
+    surchargeXof: roundXof(Number(stay.surchargeXof || 0)),
+    roomTotalXof: roundXof(Number(stay.roomTotalXof || hotelSubtotalXof)),
+    vatBaseXof: taxableSubtotalXof,
     htAmountXof: htAmount,
     vatRatePercent: vatRate,
     vatAmountXof: vatAmount,
@@ -1855,10 +2222,11 @@ export async function chargeRestaurantOrderToRoom(
   let ord: Record<string, unknown> | undefined;
 
   if (input.orderId) {
-    const kx = getKnex();
-    ord = (await kx('orders')
-      .where({ id: input.orderId, restaurant_id: rid })
-      .first()) as Record<string, unknown> | undefined;
+    ord = await withTransaction(async (trx) => {
+      return (await trx('orders')
+        .where({ id: input.orderId, restaurant_id: rid })
+        .first()) as Record<string, unknown> | undefined;
+    });
     if (!ord) {
       throw new AppError(404, 'Commande restaurant introuvable.');
     }
@@ -1888,19 +2256,18 @@ export async function chargeRestaurantOrderToRoom(
   });
 
   if (input.orderId && ord) {
-    const kx = getKnex();
-    {
-      const sigTag = input.signatureDataUrl
-        ? ` · Signé par ${(input.signedByName || stayBefore.guestName || 'Client').trim()}`
-        : '';
-      const tag = `[Hôtel · Ch. ${roomNumber || '?'} · ${serviceLabel} · Séjour ${stay.reference}${sigTag}]`;
-      const existingNotes = String(ord.notes || '').trim();
-      const nextNotes = existingNotes.includes(stay.reference)
-        ? existingNotes
-        : existingNotes
-          ? `${existingNotes} | ${tag}`
-          : tag;
-      await kx('orders')
+    const sigTag = input.signatureDataUrl
+      ? ` · Signé par ${(input.signedByName || stayBefore.guestName || 'Client').trim()}`
+      : '';
+    const tag = `[Hôtel · Ch. ${roomNumber || '?'} · ${serviceLabel} · Séjour ${stay.reference}${sigTag}]`;
+    const existingNotes = String(ord.notes || '').trim();
+    const nextNotes = existingNotes.includes(stay.reference)
+      ? existingNotes
+      : existingNotes
+        ? `${existingNotes} | ${tag}`
+        : tag;
+    await withTransaction(async (trx) => {
+      await trx('orders')
         .where({ id: input.orderId, restaurant_id: rid })
         .update({
           hotel_stay_id: input.stayId,
@@ -1910,13 +2277,13 @@ export async function chargeRestaurantOrderToRoom(
           notes: nextNotes,
           updated_at: new Date().toISOString(),
         });
-      broadcastRestaurantEvent(rid, 'order:updated', {
-        id: input.orderId,
-        hotelRoomNumber: roomNumber,
-        hotelServiceLabel: serviceLabel,
-        hotelChargeStatus: 'CHARGED_TO_ROOM',
-      });
-    }
+    });
+    broadcastRestaurantEvent(rid, 'order:updated', {
+      id: input.orderId,
+      hotelRoomNumber: roomNumber,
+      hotelServiceLabel: serviceLabel,
+      hotelChargeStatus: 'CHARGED_TO_ROOM',
+    });
   }
   return stay;
 }
@@ -2045,153 +2412,168 @@ export async function createHotelRestaurantOrder(
 // =========================================================================
 
 export async function listPublicHotelProperties() {
-  return runWithBypassRls(async () => {
-    const kx = getKnex();
-    const restaurants = (await kx('restaurants')
-      .where({ status: 'ACTIVE' })
-      .orderBy('name', 'asc')) as Record<string, unknown>[];
+  return runWithBypassRls(async () =>
+    withTransaction(async (trx) => {
+      const restaurants = (await trx('restaurants')
+        .whereIn('status', ['ACTIVE', 'TRIAL'])
+        .whereNull('deleted_at')
+        .orderBy('name', 'asc')) as Record<string, unknown>[];
 
-    const results: Array<{
-      restaurantId: string;
-      slug: string;
-      hotelName: string;
-      city: string;
-      address: string;
-      phone: string;
-      starRating: number;
-      defaultCheckInTime: string;
-      defaultCheckOutTime: string;
-      cancellationPolicy: string;
-      cityTaxPerNightXof: number;
-      roomTypesCount: number;
-      totalRooms: number;
-      minRateXof: number;
-      roomTypeNames: string[];
-    }> = [];
+      const results: Array<{
+        restaurantId: string;
+        slug: string;
+        hotelName: string;
+        city: string;
+        address: string;
+        phone: string;
+        starRating: number;
+        defaultCheckInTime: string;
+        defaultCheckOutTime: string;
+        cancellationPolicy: string;
+        cityTaxPerNightXof: number;
+        roomTypesCount: number;
+        totalRooms: number;
+        minRateXof: number;
+        roomTypeNames: string[];
+      }> = [];
 
-    for (const rest of restaurants) {
-      const rid = String(rest.id);
-      const roomTypes = (await kx('hotel_room_types')
-        .where({ restaurant_id: rid, active: true })
-        .orderBy('base_rate_xof', 'asc')) as Record<string, unknown>[];
-      if (roomTypes.length === 0) continue;
+      for (const rest of restaurants) {
+        const rid = String(rest.id);
+        const roomTypes = (await trx('hotel_room_types')
+          .where({ restaurant_id: rid, active: 1 })
+          .orderBy('base_rate_xof', 'asc')) as Record<string, unknown>[];
+        if (roomTypes.length === 0) continue;
 
-      const rooms = (await kx('hotel_rooms')
-        .where({ restaurant_id: rid, active: true })
-        .whereNot({ status: 'MAINTENANCE' })) as Record<string, unknown>[];
-      if (rooms.length === 0) continue;
+        const rooms = (await trx('hotel_rooms')
+          .where({ restaurant_id: rid, active: 1 })
+          .whereNotIn('status', ['MAINTENANCE', 'DIRTY', 'CLEANING', 'INSPECTION'])) as Record<string, unknown>[];
+        if (rooms.length === 0) continue;
 
-      const settings = await getHotelSettings(rid);
-      const validTypeIds = new Set(rooms.map((r) => String(r.room_type_id)));
-      const bookableTypes = roomTypes.filter((rt) => validTypeIds.has(String(rt.id)));
-      if (bookableTypes.length === 0) continue;
+        const settings = await getHotelSettings(rid);
+        const validTypeIds = new Set(rooms.map((r) => String(r.room_type_id)));
+        const bookableTypes = roomTypes.filter((rt) => validTypeIds.has(String(rt.id)));
+        if (bookableTypes.length === 0) continue;
 
-      const minRateXof = Math.min(
-        ...bookableTypes.map((rt) => Math.round(Number(rt.base_rate_xof || 0))),
-      );
+        const minRateXof = Math.min(
+          ...bookableTypes.map((rt) => Math.round(Number(rt.base_rate_xof || 0))),
+        );
 
-      results.push({
-        restaurantId: rid,
-        slug: String(rest.slug),
-        hotelName: settings.hotelName || String(rest.name),
-        city: String(rest.city || ''),
-        address: settings.hotelAddress || String(rest.address || ''),
-        phone: settings.hotelPhone || String(rest.phone || ''),
-        starRating: settings.starRating,
-        defaultCheckInTime: settings.defaultCheckInTime,
-        defaultCheckOutTime: settings.defaultCheckOutTime,
-        cancellationPolicy: settings.cancellationPolicy,
-        cityTaxPerNightXof: settings.cityTaxPerNightXof,
-        roomTypesCount: bookableTypes.length,
-        totalRooms: rooms.length,
-        minRateXof,
-        roomTypeNames: bookableTypes.slice(0, 4).map((rt) => String(rt.name)),
-      });
-    }
+        results.push({
+          restaurantId: rid,
+          slug: String(rest.slug),
+          hotelName: settings.hotelName || String(rest.name),
+          city: String(rest.city || ''),
+          address: settings.hotelAddress || String(rest.address || ''),
+          phone: settings.hotelPhone || String(rest.phone || ''),
+          starRating: settings.starRating,
+          defaultCheckInTime: settings.defaultCheckInTime,
+          defaultCheckOutTime: settings.defaultCheckOutTime,
+          cancellationPolicy: settings.cancellationPolicy,
+          cityTaxPerNightXof: settings.cityTaxPerNightXof,
+          roomTypesCount: bookableTypes.length,
+          totalRooms: rooms.length,
+          minRateXof,
+          roomTypeNames: bookableTypes.slice(0, 4).map((rt) => String(rt.name)),
+        });
+      }
 
-    return results;
-  });
+      return results;
+    }),
+  );
 }
 
 export async function getPublicHotelContext(
   slug: string,
   dateRange?: { checkInDate?: string; checkOutDate?: string },
 ) {
-  const kx = getKnex();
-  const rest = (await kx('restaurants')
-    .where({ slug })
-    .whereNot({ status: 'DELETED' })
-    .first()) as Record<string, unknown> | undefined;
-  if (!rest) return null;
-  const rid = String(rest.id);
-  const settings = await getHotelSettings(rid);
-  const roomTypes = (await kx('hotel_room_types')
-    .where({ restaurant_id: rid, active: true })
-    .orderBy('base_rate_xof', 'asc')) as Record<string, unknown>[];
-  const rooms = (await kx('hotel_rooms')
-    .where({ restaurant_id: rid, active: true })
-    .whereNot({ status: 'MAINTENANCE' })) as Record<string, unknown>[];
+  return withTransaction(async (trx) => {
+    const rest = (await trx('restaurants')
+      .where({ slug })
+      .whereIn('status', ['ACTIVE', 'TRIAL'])
+      .whereNull('deleted_at')
+      .first()) as Record<string, unknown> | undefined;
+    if (!rest) return null;
+    const rid = String(rest.id);
+    const settings = await getHotelSettings(rid);
+    const roomTypes = (await trx('hotel_room_types')
+      .where({ restaurant_id: rid, active: 1 })
+      .orderBy('base_rate_xof', 'asc')) as Record<string, unknown>[];
+    const rooms = (await trx('hotel_rooms')
+      .where({ restaurant_id: rid, active: 1 })
+      .whereNotIn('status', ['MAINTENANCE', 'DIRTY', 'CLEANING', 'INSPECTION'])) as Record<string, unknown>[];
 
-  const hasValidRange = Boolean(
-    dateRange?.checkInDate &&
-      dateRange?.checkOutDate &&
-      dateRange.checkOutDate > dateRange.checkInDate,
-  );
-  const busyRoomIds = new Set<string>();
-  if (hasValidRange && dateRange?.checkInDate && dateRange?.checkOutDate) {
-    const overlapping = (await kx('hotel_stays')
-      .where({ restaurant_id: rid })
-      .whereIn('status', ['RESERVED', 'CHECKED_IN'])
-      .andWhere('check_in_date', '<', dateRange.checkOutDate)
-      .andWhere('check_out_date', '>', dateRange.checkInDate)
-      .select('room_id')) as Array<{ room_id: string }>;
-    for (const row of overlapping) {
-      busyRoomIds.add(String(row.room_id));
-    }
-  }
-
-  return {
-    restaurantId: rid,
-    slug: String(rest.slug),
-    hotelName: settings.hotelName || String(rest.name),
-    city: String(rest.city || ''),
-    phone: settings.hotelPhone || String(rest.phone || ''),
-    email: settings.hotelEmail || String(rest.email || ''),
-    address: settings.hotelAddress || String(rest.address || ''),
-    starRating: settings.starRating,
-    defaultCheckInTime: settings.defaultCheckInTime,
-    defaultCheckOutTime: settings.defaultCheckOutTime,
-    cancellationPolicy: settings.cancellationPolicy,
-    cityTaxPerNightXof: settings.cityTaxPerNightXof,
-    acceptedPaymentMethods: settings.acceptedPaymentMethods,
-    roomTypes: roomTypes.map((rt) => {
-      let amenities: string[] = [];
-      try {
-        const parsed = JSON.parse(String(rt.amenities_json || '[]'));
-        if (Array.isArray(parsed)) amenities = parsed.map(String);
-      } catch {
-        amenities = [];
+    const hasValidRange = Boolean(
+      dateRange?.checkInDate &&
+        dateRange?.checkOutDate &&
+        dateRange.checkOutDate > dateRange.checkInDate,
+    );
+    const busyRoomIds = new Set<string>();
+    if (hasValidRange && dateRange?.checkInDate && dateRange?.checkOutDate) {
+      const overlapping = (await trx('hotel_stays')
+        .where({ restaurant_id: rid })
+        .whereIn('status', ['RESERVED', 'CHECKED_IN'])
+        .andWhere('check_in_date', '<', dateRange.checkOutDate)
+        .andWhere('check_out_date', '>', dateRange.checkInDate)
+        .select('room_id')) as Array<{ room_id: string }>;
+      for (const row of overlapping) {
+        busyRoomIds.add(String(row.room_id));
       }
-      const matchingRooms = rooms.filter(
-        (r) => String(r.room_type_id) === String(rt.id),
-      );
-      const availableRooms = hasValidRange
-        ? matchingRooms.filter((r) => !busyRoomIds.has(String(r.id))).length
-        : matchingRooms.length;
-      return {
-        id: String(rt.id),
-        name: String(rt.name),
-        code: String(rt.code || ''),
-        description: String(rt.description || ''),
-        baseRateXof: Math.round(Number(rt.base_rate_xof || 0)),
-        capacityAdults: Number(rt.capacity_adults || 2),
-        capacityChildren: Number(rt.capacity_children || 0),
-        amenities,
-        totalRooms: matchingRooms.length,
-        availableRooms,
-      };
-    }),
-  };
+      const hasBlocksTable = await trx.schema.hasTable('hotel_room_blocks');
+      if (hasBlocksTable) {
+        const blocks = (await trx('hotel_room_blocks')
+          .where({ restaurant_id: rid, status: 'ACTIVE' })
+          .andWhere('start_date', '<', dateRange.checkOutDate)
+          .andWhere('end_date', '>', dateRange.checkInDate)
+          .select('room_id')) as Array<{ room_id: string }>;
+        for (const b of blocks) {
+          busyRoomIds.add(String(b.room_id));
+        }
+      }
+    }
+
+    return {
+      restaurantId: rid,
+      slug: String(rest.slug),
+      hotelName: settings.hotelName || String(rest.name),
+      city: String(rest.city || ''),
+      phone: settings.hotelPhone || String(rest.phone || ''),
+      email: settings.hotelEmail || String(rest.email || ''),
+      address: settings.hotelAddress || String(rest.address || ''),
+      starRating: settings.starRating,
+      defaultCheckInTime: settings.defaultCheckInTime,
+      defaultCheckOutTime: settings.defaultCheckOutTime,
+      cancellationPolicy: settings.cancellationPolicy,
+      cityTaxPerNightXof: settings.cityTaxPerNightXof,
+      acceptedPaymentMethods: settings.acceptedPaymentMethods,
+      roomTypes: roomTypes.map((rt) => {
+        let amenities: string[] = [];
+        try {
+          const parsed = JSON.parse(String(rt.amenities_json || '[]'));
+          if (Array.isArray(parsed)) amenities = parsed.map(String);
+        } catch {
+          amenities = [];
+        }
+        const matchingRooms = rooms.filter(
+          (r) => String(r.room_type_id) === String(rt.id),
+        );
+        const availableRooms = hasValidRange
+          ? matchingRooms.filter((r) => !busyRoomIds.has(String(r.id))).length
+          : matchingRooms.length;
+        return {
+          id: String(rt.id),
+          name: String(rt.name),
+          code: String(rt.code || ''),
+          description: String(rt.description || ''),
+          baseRateXof: Math.round(Number(rt.base_rate_xof || 0)),
+          capacityAdults: Number(rt.capacity_adults || 2),
+          capacityChildren: Number(rt.capacity_children || 0),
+          amenities,
+          totalRooms: matchingRooms.length,
+          availableRooms,
+        };
+      }),
+    };
+  });
 }
 
 export async function createPublicHotelBooking(
@@ -2210,12 +2592,10 @@ export async function createPublicHotelBooking(
     notes?: string;
   },
 ) {
+  assertValidStayDates(input.checkInDate, input.checkOutDate);
   const todayIso = new Date().toISOString().slice(0, 10);
   if (input.checkInDate < todayIso) {
     throw new AppError(400, 'La date d’arrivée ne peut pas être antérieure à aujourd’hui.');
-  }
-  if (input.checkOutDate <= input.checkInDate) {
-    throw new AppError(400, 'La date de départ doit être postérieure à la date d’arrivée.');
   }
 
   const ctx = await getPublicHotelContext(slug);
@@ -2227,116 +2607,127 @@ export async function createPublicHotelBooking(
     throw new AppError(404, 'Catégorie de chambre introuvable pour cet établissement.');
   }
 
-  const quote = await calculatePriceQuote(rid, {
-    roomTypeId: input.roomTypeId,
-    checkInDate: input.checkInDate,
-    checkOutDate: input.checkOutDate,
-    promoCode: input.promoCode,
-  });
-
   const stayId = newId('hst');
   const reference = `WEB-${Date.now().toString(36).toUpperCase().slice(-6)}`;
   const now = new Date().toISOString();
 
-  const chosenRoom = await withTransaction(async (trx: Knex.Transaction) => {
-    const candidateRooms = (await trx('hotel_rooms')
-      .where({ restaurant_id: rid, room_type_id: input.roomTypeId, active: true })
-      .whereNot({ status: 'MAINTENANCE' })) as Record<string, unknown>[];
+  let bookingResult!: {
+    chosenRoom: Record<string, unknown>;
+    quote: Awaited<ReturnType<typeof computeStayPriceQuoteInTrx>>;
+  };
 
-    let availableRoom: Record<string, unknown> | undefined;
-    for (const r of candidateRooms) {
-      const overlap = await trx('hotel_stays')
-        .where({ restaurant_id: rid, room_id: String(r.id) })
-        .whereIn('status', ['RESERVED', 'CHECKED_IN'])
-        .andWhere('check_in_date', '<', input.checkOutDate)
-        .andWhere('check_out_date', '>', input.checkInDate)
-        .first();
-      if (!overlap) {
-        availableRoom = r;
-        break;
+  try {
+    bookingResult = await withTransaction(async (trx: Knex.Transaction) => {
+      const candidateRooms = (await trx('hotel_rooms')
+        .where({ restaurant_id: rid, room_type_id: input.roomTypeId, active: 1 })
+        .whereNotIn('status', ['MAINTENANCE', 'DIRTY', 'CLEANING', 'INSPECTION'])
+        .orderBy('number', 'asc')) as Record<string, unknown>[];
+
+      let availableRoom: Record<string, unknown> | undefined;
+      for (const r of candidateRooms) {
+        try {
+          await assertNoRoomOverlapOrBlock(trx, rid, {
+            roomId: String(r.id),
+            checkInDate: input.checkInDate,
+            checkOutDate: input.checkOutDate,
+          });
+          availableRoom = r;
+          break;
+        } catch {
+          continue;
+        }
       }
-    }
-    if (!availableRoom) {
-      throw new AppError(
-        409,
-        'Aucune chambre disponible pour ces dates sur cette catégorie.',
+      if (!availableRoom) {
+        throw new AppError(
+          409,
+          'Aucune chambre disponible pour ces dates sur cette catégorie.',
+        );
+      }
+
+      const quote = await computeStayPriceQuoteInTrx(
+        trx,
+        rid,
+        {
+          roomTypeId: input.roomTypeId,
+          checkInDate: input.checkInDate,
+          checkOutDate: input.checkOutDate,
+          promoCode: input.promoCode,
+        },
+        { enforceOverrideRbac: false },
       );
-    }
 
-    await trx('hotel_stays').insert({
-      id: stayId,
-      restaurant_id: rid,
-      room_id: String(availableRoom.id),
-      room_type_id: input.roomTypeId,
-      reference,
-      guest_name: input.guestName.trim(),
-      guest_phone: input.guestPhone.trim(),
-      guest_email: (input.guestEmail || '').trim(),
-      guest_id_type: '',
-      guest_id_number: '',
-      adults: input.adults,
-      children: input.children,
-      check_in_date: input.checkInDate,
-      check_out_date: input.checkOutDate,
-      actual_check_in_at: null,
-      actual_check_out_at: null,
-      nightly_rate_xof: quote.avgNightlyRateXof,
-      nights_count: quote.nightsCount,
-      status: 'RESERVED',
-      source: 'ONLINE',
-      board_plan: input.boardPlan || 'RO',
-      promo_code: (input.promoCode || '').trim().toUpperCase(),
-      discount_xof: quote.discountXof,
-      notes: (input.notes || '').trim(),
-      total_charges_xof: quote.totalXof,
-      total_paid_xof: 0,
-      created_by_user_id: null,
-      created_at: now,
-      updated_at: now,
+      await trx('hotel_stays').insert({
+        id: stayId,
+        restaurant_id: rid,
+        room_id: String(availableRoom.id),
+        room_type_id: input.roomTypeId,
+        reference,
+        guest_name: input.guestName.trim(),
+        guest_phone: input.guestPhone.trim(),
+        guest_email: (input.guestEmail || '').trim(),
+        guest_id_type: '',
+        guest_id_number: '',
+        adults: input.adults,
+        children: input.children,
+        check_in_date: input.checkInDate,
+        check_out_date: input.checkOutDate,
+        actual_check_in_at: null,
+        actual_check_out_at: null,
+        ...buildPricingColumnValues(quote),
+        status: 'RESERVED',
+        source: 'ONLINE',
+        board_plan: input.boardPlan || 'RO',
+        promo_code: quote.promoCode,
+        notes: (input.notes || '').trim(),
+        total_charges_xof: quote.grandTotalXof,
+        total_paid_xof: 0,
+        created_by_user_id: null,
+        created_at: now,
+        updated_at: now,
+      });
+
+      await syncStayPricingFolioLines(
+        trx,
+        rid,
+        stayId,
+        quote,
+        String(availableRoom.number),
+        null,
+        now,
+      );
+
+      await trx('hotel_messages').insert({
+        id: newId('hmg'),
+        restaurant_id: rid,
+        stay_id: stayId,
+        channel: 'WHATSAPP',
+        event_type: 'BOOKING_CONFIRM',
+        recipient: input.guestPhone.trim(),
+        subject: `Confirmation ${reference}`,
+        body: `Bonjour ${input.guestName.trim()}, votre réservation ${reference} (${input.checkInDate} → ${input.checkOutDate}) à ${ctx.hotelName} est confirmée. Montant total TTC + taxes : ${quote.grandTotalXof} FCFA.`,
+        status: 'LOGGED',
+        created_at: now,
+      });
+
+      return { chosenRoom: availableRoom, quote };
     });
-
-    await trx('hotel_folio_items').insert({
-      id: newId('hfi'),
-      restaurant_id: rid,
-      stay_id: stayId,
-      category: 'ROOM_NIGHT',
-      description: `Réservation en ligne — Chambre ${String(availableRoom.number)} (${quote.nightsCount} nuit${quote.nightsCount > 1 ? 's' : ''})`,
-      quantity: quote.nightsCount,
-      unit_price_xof: quote.avgNightlyRateXof,
-      total_xof: quote.totalXof,
-      linked_order_id: null,
-      posted_by_user_id: null,
-      created_at: now,
-    });
-
-    await trx('hotel_messages').insert({
-      id: newId('hmg'),
-      restaurant_id: rid,
-      stay_id: stayId,
-      channel: 'WHATSAPP',
-      event_type: 'BOOKING_CONFIRM',
-      recipient: input.guestPhone.trim(),
-      subject: `Confirmation ${reference}`,
-      body: `Bonjour ${input.guestName.trim()}, votre réservation ${reference} (${input.checkInDate} → ${input.checkOutDate}) à ${ctx.hotelName} est confirmée. Montant estimé : ${quote.totalXof} FCFA.`,
-      status: 'LOGGED',
-      created_at: now,
-    });
-
-    return availableRoom;
-  });
+  } catch (err) {
+    throw mapBookingDbError(err);
+  }
 
   broadcastRestaurantEvent(rid, 'hotel:updated', { scope: 'online_booking', id: stayId });
   return {
     id: stayId,
     reference,
-    roomNumber: String(chosenRoom.number),
+    roomNumber: String(bookingResult.chosenRoom.number),
     roomTypeName: selectedType.name,
     checkInDate: input.checkInDate,
     checkOutDate: input.checkOutDate,
-    nightsCount: quote.nightsCount,
-    totalXof: quote.totalXof,
-    cityTaxTotalXof: quote.cityTaxTotalXof,
-    discountXof: quote.discountXof,
+    nightsCount: bookingResult.quote.nightsCount,
+    totalXof: bookingResult.quote.roomTotalXof,
+    cityTaxTotalXof: bookingResult.quote.cityTaxTotalXof,
+    grandTotalXof: bookingResult.quote.grandTotalXof,
+    discountXof: bookingResult.quote.discountXof,
     hotelName: ctx.hotelName,
     slug: ctx.slug,
   };

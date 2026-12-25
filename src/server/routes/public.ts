@@ -246,7 +246,12 @@ publicRouter.get(
         checkOutDate: string;
         promoCode?: string;
       };
-      const quote = await calculatePriceQuote(ctx.restaurantId, q);
+      const quote = await calculatePriceQuote(ctx.restaurantId, {
+        roomTypeId: q.roomTypeId,
+        checkInDate: q.checkInDate,
+        checkOutDate: q.checkOutDate,
+        promoCode: q.promoCode,
+      });
       res.json({ quote });
     } catch (err) {
       handleControllerError(res, err, 'Impossible de calculer le tarif.');
